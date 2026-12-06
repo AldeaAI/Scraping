@@ -1,0 +1,88 @@
+"""Offline tests for src/metrocuadrado_sweep.py: run with  python -m pytest tests"""
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import metrocuadrado_sweep as m  # noqa: E402
+
+
+def page(payload: str) -> str:
+    """Wrap text the way Next.js embeds it: a JSON string inside a script push call."""
+    return f'<script>self.__next_f.push([1,{json.dumps(payload)}])</script>'
+
+
+def result(listing_id, barrio="LAURELES", rooms="3", link=None):
+    return {
+        "midinmueble": listing_id, "link": link or f"/inmueble/venta-apartamento-medellin/{listing_id}",
+        "mtipoinmueble": {"id": "1", "nombre": "Apartamento"}, "mvalorventa": 500000000, "marea": 80,
+        "mareac": 85, "mnrocuartos": rooms, "mnrobanos": "2", "mnrogarajes": "1", "estrato": 5,
+        "mciudad": {"id": "3", "nombre": "Medellín"}, "mzona": None, "mbarrio": barrio,
+        "mnombrecomunbarrio": barrio.title(), "mestadoinmueble": "Usado", "data": {"mvaloradministracion": "400000"},
+        "featured": ["area:80", " tiempoConstruido:Entre 5 y 10 años", " nroPiso:7", " ascensor:S", " conPiscina:N"],
+    }
+
+
+def search_page(results, total):
+    return page('x:["$","$L1",null,{"initialResults":' + json.dumps({"totalHits": total, "results": results}) + "}]")
+
+
+def test_search_results_and_row_flattening():
+    results, total = m.search_results(search_page([result("A")], 1))
+    assert total == 1
+    row = m.listing_row(results[0], "apartamento", "medellin")
+    assert row["rooms"] == 3 and row["built_area"] == 85 and row["admin_fee"] == 400000
+    assert row["built_time"] == "Entre 5 y 10 años" and row["floor"] == 7
+    assert row["amenities"] == "ascensor"
+
+
+def test_projects_are_skipped():
+    assert not m.is_wanted(result("P", link="/proyecto/xyz/P"))
+    assert m.is_wanted(result("A"))
+
+
+def test_coordinates_and_null_island():
+    html = page('{"coordinates":{"lon":-75.55,"lat":6.2},"title":"x"}')
+    assert m.listing_coordinates(html) == (6.2, -75.55)
+    assert m.listing_coordinates(page('{"coordinates":{"lon":0,"lat":0}}')) is None
+
+
+def test_slug():
+    assert m.slug("Los Balsos No. 1") == "los-balsos-no-1"
+    assert m.slug("Belén") == "belen"
+    assert m.slug("") is None
+
+
+class FakeFetcher:
+    """Serves search pages from a dict of URL -> (results, total); the site shows at most 2."""
+
+    def __init__(self, pages):
+        self.pages, self.urls = pages, []
+
+    def get(self, url):
+        self.urls.append(url)
+        results, total = self.pages.get(url, ([], 0))
+        return search_page(results[:2], total)
+
+
+def test_overflowing_search_is_split_by_stratum_and_neighbourhood():
+    base = "https://www.metrocuadrado.com/apartamento/venta/medellin/"
+    a, b, c = result("A", "LAURELES"), result("B", "BELEN"), result("C", "BELEN")
+    fetcher = FakeFetcher({
+        base: ([a, b], 3),                         # overflows: 3 results, 2 shown
+        base + "estrato-5/": ([a, b], 3),          # still overflows
+        base + "laureles/": ([a], 1),
+        base + "belen/": ([b, c], 2),              # complete
+    })
+    rows, coverage = m.sweep_search(fetcher, "apartamento", "medellin", set(), deadline=float("inf"))
+    assert {r["id"] for r in rows} == {"A", "B", "C"}
+    assert coverage.site_total == 3
+    assert base + "belen/" in fetcher.urls
+
+
+def test_merge_keeps_first_seen_and_location():
+    stored = {"A": {"id": "A", "first_seen": "2026-01-01", "lat": "6.2", "lon": "-75.5", "sale_price": 1}}
+    merged = m.merge(stored, [{"id": "A", "sale_price": 2}, {"id": "B", "sale_price": 3}], "2026-02-01")
+    assert merged["A"]["first_seen"] == "2026-01-01" and merged["A"]["lat"] == "6.2"
+    assert merged["A"]["sale_price"] == 2 and merged["A"]["last_seen"] == "2026-02-01"
+    assert merged["B"]["first_seen"] == "2026-02-01"
