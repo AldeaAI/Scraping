@@ -53,8 +53,9 @@ CITIES = [
     "la-estrella", "caldas", "copacabana", "girardota", "barbosa",
 ]
 
-DELAY_SECONDS = 1.0     # pause between requests, plus up to 50% random jitter
-RETRIES = 3
+DELAY_SECONDS = 1.5     # normal pause between requests, plus up to 50% random jitter
+MAX_DELAY_SECONDS = 12  # the pause grows up to this while the site answers "too many requests"
+RETRIES = 4
 
 DATA_DIR = Path("data/metrocuadrado")
 LISTINGS_FILE = DATA_DIR / "listings.csv"
@@ -84,10 +85,17 @@ log = logging.getLogger("metrocuadrado")
 
 @dataclass
 class Fetcher:
-    """Polite HTTP client: one request at a time, a pause between requests, retries with backoff."""
+    """Polite HTTP client: one request at a time with a pause between requests.
+
+    When the site answers 429 (too many requests) or 503, the client waits (as long as the
+    Retry-After header asks, or a minute) and doubles its pause; each success shrinks the pause
+    back towards DELAY_SECONDS.
+    """
 
     session: requests.Session
     requests_made: int = 0
+    throttled: int = 0
+    delay: float = DELAY_SECONDS
     _last: float = 0.0
 
     @classmethod
@@ -98,7 +106,7 @@ class Fetcher:
 
     def get(self, url: str) -> str | None:
         for attempt in range(1, RETRIES + 1):
-            wait = self._last + DELAY_SECONDS * (1 + random.random() / 2) - time.monotonic()
+            wait = self._last + self.delay * (1 + random.random() / 2) - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             self._last = time.monotonic()
@@ -107,14 +115,32 @@ class Fetcher:
                 response = self.session.get(url, timeout=30)
             except requests.RequestException as error:
                 log.warning("Attempt %d for %s failed: %s", attempt, url, error)
-            else:
-                if response.status_code == 200:
-                    return response.text
-                if response.status_code == 404:
-                    return None
-                log.warning("Attempt %d for %s returned %d", attempt, url, response.status_code)
+                time.sleep(10 * attempt)
+                continue
+            if response.status_code == 200:
+                self.delay = max(DELAY_SECONDS, self.delay * 0.97)
+                return response.text
+            if response.status_code == 404:
+                return None
+            if response.status_code in (429, 503):
+                self.throttled += 1
+                self.delay = min(MAX_DELAY_SECONDS, self.delay * 2)
+                pause = retry_after(response.headers.get("Retry-After"), default=60 * attempt)
+                log.warning("Attempt %d for %s returned %d; waiting %.0f s, pause now %.1f s",
+                            attempt, url, response.status_code, pause, self.delay)
+                time.sleep(pause)
+                continue
+            log.warning("Attempt %d for %s returned %d", attempt, url, response.status_code)
             time.sleep(10 * attempt)
         return None
+
+
+def retry_after(header: str | None, default: float) -> float:
+    """Seconds to wait from a Retry-After header given in seconds, capped at 5 minutes."""
+    try:
+        return min(max(float(header), 1.0), 300.0)
+    except (TypeError, ValueError):
+        return default
 
 
 _FLIGHT_CHUNK = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)')
@@ -381,7 +407,10 @@ def run_sweep(types: list[str], cities: list[str], minutes: float) -> int:
     sizes = {}
     for search_type, city in searches:
         html = fetcher.get(search_url(search_type, city))
-        sizes[(search_type, city)] = search_results(html)[1] if html else 0
+        sizes[(search_type, city)] = search_results(html)[1] if html else None
+    known = sorted(size for size in sizes.values() if size is not None)
+    fallback = known[len(known) // 2] if known else 1
+    sizes = {key: fallback if size is None else size for key, size in sizes.items()}
     total_size = max(sum(sizes.values()), 1)
     budget_left = minutes * 60 - (time.monotonic() - started)
     size_left = total_size
@@ -408,8 +437,9 @@ def run_sweep(types: list[str], cities: list[str], minutes: float) -> int:
     write_listings(listings)
     path = write_sightings(list(seen.values()), today)
     append_coverage(records)
-    log.info("Sweep done: %d listings seen, %d stored in total, %d requests in %.0f min; wrote %s",
-             len(seen), len(listings), fetcher.requests_made, (time.monotonic() - started) / 60, path)
+    log.info("Sweep done: %d listings seen, %d stored in total, %d requests (%d throttled) in %.0f min; wrote %s",
+             len(seen), len(listings), fetcher.requests_made, fetcher.throttled,
+             (time.monotonic() - started) / 60, path)
     if failed:
         log.error("Searches that failed: %s", ", ".join(failed))
     # Fail the run only when most searches failed, so one bad city does not lose the rest.

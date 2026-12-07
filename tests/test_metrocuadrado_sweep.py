@@ -1,5 +1,7 @@
 """Offline tests for src/metrocuadrado_sweep.py: run with  python -m pytest tests"""
 import json
+
+import pytest
 import sys
 from pathlib import Path
 
@@ -86,3 +88,29 @@ def test_merge_keeps_first_seen_and_location():
     assert merged["A"]["first_seen"] == "2026-01-01" and merged["A"]["lat"] == "6.2"
     assert merged["A"]["sale_price"] == 2 and merged["A"]["last_seen"] == "2026-02-01"
     assert merged["B"]["first_seen"] == "2026-02-01"
+
+
+def test_fetcher_backs_off_when_throttled(monkeypatch):
+    class Response:
+        def __init__(self, status, headers=None):
+            self.status_code, self.headers, self.text = status, headers or {}, "ok"
+
+    answers = [Response(429, {"Retry-After": "7"}), Response(429), Response(200)]
+
+    class Session:
+        def get(self, url, timeout):
+            return answers.pop(0)
+
+    sleeps = []
+    monkeypatch.setattr(m.time, "sleep", sleeps.append)
+    fetcher = m.Fetcher(Session())
+    assert fetcher.get("https://example.test/") == "ok"
+    assert fetcher.throttled == 2
+    assert 7 in sleeps and 120 in sleeps  # Retry-After honoured, otherwise a minute per attempt
+    assert fetcher.delay == pytest.approx(m.DELAY_SECONDS * 4 * 0.97)
+
+
+def test_retry_after_parsing():
+    assert m.retry_after("30", default=60) == 30
+    assert m.retry_after("Wed, 21 Oct 2026 07:28:00 GMT", default=60) == 60
+    assert m.retry_after("9999", default=60) == 300

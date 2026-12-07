@@ -47,11 +47,13 @@ jobs:
         if: (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 0') || (github.event_name == 'workflow_dispatch' && inputs.task == 'sweep')
         run: python src/metrocuadrado_sweep.py sweep --minutes ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || '120' }}
 
+      # Later steps run even if the sweep fails, so what it collected is still saved.
       - name: Fetch coordinates for new listings
-        if: github.event_name == 'schedule' || inputs.task == 'locate'
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.task == 'locate') }}
         run: python src/metrocuadrado_sweep.py locate --minutes ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || (github.event.schedule == '0 6 * * 0' && '30' || '15') }}
 
       - name: Commit data
+        if: ${{ !cancelled() }}
         run: |
           git config user.name "AldeaAI"
           git config user.email "AldeaAI@protonmail.com"
