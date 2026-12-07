@@ -107,6 +107,8 @@ def test_fetcher_backs_off_when_throttled(monkeypatch):
     assert fetcher.get("https://example.test/") == "ok"
     assert fetcher.throttled == 2
     assert 7 in sleeps and 120 in sleeps  # Retry-After honoured, otherwise a minute per attempt
+    # Pause doubled twice, then one success; the floor rose to 1.5x the pause before the 2nd throttle.
+    assert fetcher.floor == pytest.approx(m.DELAY_SECONDS * 3)
     assert fetcher.delay == pytest.approx(m.DELAY_SECONDS * 4 * 0.97)
 
 
@@ -114,3 +116,51 @@ def test_retry_after_parsing():
     assert m.retry_after("30", default=60) == 30
     assert m.retry_after("Wed, 21 Oct 2026 07:28:00 GMT", default=60) == 60
     assert m.retry_after("9999", default=60) == 300
+
+
+class _Response:
+    def __init__(self, status, text="ok", headers=None):
+        self.status_code, self.text, self.headers = status, text, headers or {}
+
+
+class _Session:
+    def __init__(self, answers):
+        self.answers, self.calls = list(answers), 0
+
+    def get(self, url, timeout):
+        self.calls += 1
+        return self.answers.pop(0)
+
+
+def test_fetcher_stops_for_good_on_403(monkeypatch):
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    session = _Session([_Response(403)])
+    fetcher = m.Fetcher(session)
+    assert fetcher.get("https://example.test/a") is None
+    assert "403" in fetcher.stopped
+    assert fetcher.get("https://example.test/b") is None and session.calls == 1  # no more requests
+
+
+def test_fetcher_stops_on_a_bot_check_page(monkeypatch):
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    fetcher = m.Fetcher(_Session([_Response(200, "<script src=/_Incapsula_Resource?x></script>")]))
+    assert fetcher.get("https://example.test/") is None and "bot-check" in fetcher.stopped
+
+
+def test_fetcher_stops_when_throttling_does_not_clear_and_at_the_cap(monkeypatch):
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    fetcher = m.Fetcher(_Session([_Response(429)] * m.RETRIES))
+    assert fetcher.get("https://example.test/") is None and "still throttled" in fetcher.stopped
+
+    capped = m.Fetcher(_Session([_Response(200)] * 5), max_requests=2)
+    assert capped.get("https://example.test/1") == "ok" and capped.get("https://example.test/2") == "ok"
+    assert capped.get("https://example.test/3") is None and "cap" in capped.stopped
+
+
+def test_fetcher_obeys_robots_txt(monkeypatch):
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    session = _Session([])
+    fetcher = m.Fetcher(session)
+    fetcher.robots = m.urllib.robotparser.RobotFileParser()
+    fetcher.robots.parse(["User-agent: *", "Disallow: /private/"])
+    assert fetcher.get("https://example.test/private/x") is None and session.calls == 0 and not fetcher.stopped
