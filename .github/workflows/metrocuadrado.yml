@@ -1,34 +1,26 @@
 name: Metrocuadrado listings
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Metrocuadrado {0}', inputs.task) || 'Metrocuadrado' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && 'Metrocuadrado session (manual)' || 'Metrocuadrado session' }}
 
-# The search pages are swept once a week in two short sessions (plain HTTP, no browser, at most
-# 90 minutes and 2,000 requests each): Bogotá on Sunday, the Valle de Aburrá on Wednesday. A daily
-# job fetches coordinates for new listings (at most 15 minutes and 600 requests). Worst case about
-# 1,000 Actions minutes a month. At most one session a day.
-# Keep runs short: the site rate-limits, and long sessions from one address risk a block. Do not
-# raise the budgets to clear the coordinate backlog faster; the daily job works through it.
+# One short session a day (plain HTTP, no browser): at most 30 minutes and 450 requests. Each
+# session reads the searches that are due (each about every two weeks, oldest first), then fetches
+# coordinates for a sample of new listings. About 1,000 Actions minutes a month.
+# Keep sessions short and never run two a day: the site rate-limits, and long sessions from one
+# address risk a block. A session that meets throttling or a block stops and saves what it has.
 on:
   schedule:
-    - cron: '0 6 * * 0'    # Sunday 06:00 UTC (01:00 in Colombia): Bogotá sweep
-    - cron: '0 6 * * 3'    # Wednesday 06:00 UTC: Valle de Aburrá sweep
-    - cron: '0 7 * * 1,2,4,5,6'  # other days 07:00 UTC: coordinates only
+    - cron: '0 6 * * *'    # every day 06:00 UTC (01:00 in Colombia)
   workflow_dispatch:
     inputs:
-      task:
-        description: 'What to run'
-        required: true
-        type: choice
-        options: [sweep, locate]
       minutes:
-        description: 'Time budget in minutes for that task (keep it short)'
+        description: 'Time budget in minutes (keep it short)'
         required: false
         default: '30'
       cities:
-        description: 'Cities to sweep, separated by spaces (sweep only)'
+        description: 'Cities, separated by spaces'
         required: false
-        default: 'bogota medellin envigado sabaneta itagui bello la-estrella caldas copacabana girardota barbosa'
+        default: 'bogota medellin envigado sabaneta itagui bello la-estrella caldas-antioquia copacabana girardota barbosa-antioquia'
 
-# Runs never overlap, so their commits cannot conflict.
+# Sessions never overlap, so their commits cannot conflict.
 concurrency:
   group: metrocuadrado-data
   cancel-in-progress: false
@@ -39,7 +31,7 @@ permissions:
 jobs:
   collect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -50,20 +42,13 @@ jobs:
       - name: Install dependencies
         run: pip install requests==2.32.3
 
-      - name: Sweep search pages
-        id: sweep
-        if: (github.event_name == 'schedule' && startsWith(github.event.schedule, '0 6 ')) || (github.event_name == 'workflow_dispatch' && inputs.task == 'sweep')
+      - name: Collect
         run: >-
-          python src/metrocuadrado_sweep.py sweep
-          --minutes ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || '90' }}
-          --cities ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 3') && 'medellin envigado sabaneta itagui bello la-estrella caldas copacabana girardota barbosa' || (github.event_name == 'schedule' && 'bogota') || inputs.cities }}
+          python src/metrocuadrado_sweep.py session
+          --minutes ${{ inputs.minutes || '30' }}
+          --cities ${{ inputs.cities || 'bogota medellin envigado sabaneta itagui bello la-estrella caldas-antioquia copacabana girardota barbosa-antioquia' }}
 
-      # Never in the same session as a sweep (one short session a day), and the commit step
-      # still runs if a step stops early, so what was collected is saved.
-      - name: Fetch coordinates for new listings
-        if: ${{ !cancelled() && ((github.event_name == 'schedule' && startsWith(github.event.schedule, '0 7 ')) || inputs.task == 'locate') }}
-        run: python src/metrocuadrado_sweep.py locate --minutes ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || '15' }}
-
+      # Runs even if the session stopped early, so what it collected is saved.
       - name: Commit data
         if: ${{ !cancelled() }}
         run: |

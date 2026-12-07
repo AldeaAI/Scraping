@@ -2,17 +2,21 @@
 
 ## Metrocuadrado listings (`src/metrocuadrado_sweep.py`)
 
-Collects metrocuadrado.com sale listings for Bogotá and the Valle de Aburrá with plain HTTP
+Collects metrocuadrado.com sale listings (for now Bogotá and the Valle de Aburrá; another city is one more name in `--cities`) with plain HTTP
 requests: no browser, one GitHub Actions job ([metrocuadrado.yml](.github/workflows/metrocuadrado.yml)).
 
-- **Weekly sweep**, in two sessions (Bogotá on Sunday, the Valle de Aburrá on Wednesday): reads the
-  search pages for apartments, studios, houses and offices. A search page shows at most about 50
-  results and cannot be paged without the site's JavaScript, so larger searches are split by stratum
-  and neighbourhood until each slice fits on one page. Time is shared among searches in proportion
-  to their size, within a 90-minute budget; coverage per search is logged in
-  `data/metrocuadrado/sweeps.csv`.
-- **Coordinates** (the other days, 15 minutes): search results carry no position, so each new
-  listing's own page is fetched once and its coordinates are stored.
+One **30-minute session a day** does all the work:
+
+- **Search pages.** A search page shows at most about 50 results and cannot be paged without the
+  site's JavaScript, so a city with more is covered by smaller searches ("slices": by stratum, by
+  neighbourhood, and by neighbourhood and stratum where needed). The slices are remembered in
+  `slices.csv`; each session reads the ones that are due, oldest first. A slice is read again
+  after 14 days (60 if it was empty), so each city is refreshed about every two weeks, and new
+  listings appear within that time.
+- **Coordinates.** Search results carry no position, so a listing's own page is fetched once for
+  its coordinates, but only for a sample: up to 10 listings per neighbourhood (and every listing
+  without one). The others take their neighbourhood's position when the data is used. About a
+  fifth of each session's requests go to this.
 
 **Not getting blocked.** The site rate-limits (HTTP 429 with Retry-After) and uses a bot-protection
 service, so the collector is deliberately slow and stops early rather than push through:
@@ -20,22 +24,22 @@ service, so the collector is deliberately slow and stops early rather than push 
 - one request at a time, 3 to 4.5 s apart; robots.txt is read and obeyed;
 - on 429/503 it waits as long as asked, doubles its pause, and never goes back below 1.5× the pause
   that was throttled;
-- it stops the run, saving what it has, on a 403, a bot-check page, throttling that outlasts three
-  attempts, 15 throttled answers, or its request cap (2,000 per sweep, 600 per coordinates run);
-- at most one short session a day; a failed step still commits its data.
+- it stops the session, saving what it has, on a 403, a bot-check page, throttling that outlasts
+  three attempts, 15 throttled answers, or its cap of 450 requests;
+- one session a day, at most 30 minutes; a session that stops early still commits its data.
 
 Keep it that way: do not raise budgets or run long manual jobs to collect faster.
 
 | File | Contents |
 |---|---|
 | `data/metrocuadrado/listings.csv` | One row per listing ever seen: latest attributes, amenities, first/last seen, coordinates |
-| `data/metrocuadrado/sightings/YYYY-MM-DD.csv.gz` | Listings seen in that sweep, with their asking price |
-| `data/metrocuadrado/sweeps.csv` | Per sweep and search: the site's total, listings collected, requests |
+| `data/metrocuadrado/sightings/YYYY-MM-DD.csv.gz` | Listings seen that day, with their asking price |
+| `data/metrocuadrado/slices.csv` | The plan: every slice, the site's total for it and when it was last read |
+| `data/metrocuadrado/sessions.csv` | Per session: requests, throttled answers, slices read and still due, listings seen, new and located |
 
 ```bash
 pip install requests
-python src/metrocuadrado_sweep.py sweep --minutes 90 --cities bogota
-python src/metrocuadrado_sweep.py locate --minutes 15
+python src/metrocuadrado_sweep.py session --minutes 30
 python -m pytest tests   # offline tests
 ```
 

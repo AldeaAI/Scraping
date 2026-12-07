@@ -1,28 +1,29 @@
 #!/usr/bin/env python
-"""Collect every metrocuadrado.com sale listing for the covered cities, without a browser.
+"""Collect metrocuadrado.com sale listings for the covered cities, without a browser.
 
 The search pages are rendered on the server: one plain HTTP request returns up to about 50
 listings with price, areas, rooms, bathrooms, garages, administration fee, stratum, age and
-amenities. A page cannot be paged further without the site's JavaScript, so a search with more
-results is split into smaller ones (by stratum and neighbourhood) until each fits on one page.
-Only the coordinates are missing from search results, so each listing's own page is fetched
-once, the first time the listing is seen, and the position is stored.
+amenities. A page cannot be paged further without the site's JavaScript, so a city with more
+results is covered by smaller searches ("slices": by stratum, by neighbourhood, by both). The
+slices are remembered in slices.csv.
 
-Commands:
-    sweep      read the search pages of every city and type; record what is listed today
-    locate     fetch coordinates for listings that have none yet, within a time budget
+Collection runs in short daily sessions. Each reads the slices that are due (each slice about every
+two weeks, oldest first) and then fetches coordinates for a sample of new listings: up to ten per
+neighbourhood, the rest take their neighbourhood's position downstream.
 
 Data, under data/metrocuadrado/:
-    listings.csv               one row per listing ever seen: latest attributes and coordinates
-    sightings/YYYY-MM-DD.csv.gz  one row per listing in that day's sweep, with its asking price
-    sweeps.csv                 per sweep, city and type: the site's total and how many were collected
+    listings.csv                 one row per listing ever seen: latest attributes, first/last seen, coordinates
+    sightings/YYYY-MM-DD.csv.gz  listings seen that day, with their asking price
+    slices.csv                   the plan: every slice, its last total and when it was last read
+    sessions.csv                 one row per session: requests, slices read, listings seen and located
 
-Run both with:  python src/metrocuadrado_sweep.py sweep && python src/metrocuadrado_sweep.py locate
+Run:  python src/metrocuadrado_sweep.py session --minutes 30
 
 Politeness, so the site has no reason to block us: one request at a time, about 3 to 4.5 s apart;
 robots.txt is read first and obeyed; "too many requests" answers are waited out (Retry-After)
-and slow everything down; a run stops for good, keeping what it collected, at the first sign of a
-block (403, a bot-check page, throttling that does not clear) and after a fixed number of requests.
+and slow everything down; a session stops for good, keeping what it collected, at the first sign
+of a block (403, a bot-check page, throttling that does not clear) and after a fixed number of
+requests.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ import time
 import unicodedata
 import urllib.robotparser
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import requests
@@ -54,16 +55,19 @@ USER_AGENT = (
 # units and studios (1,231 in Medellín against 13,413 for "apartamento" in December 2026), so
 # apartments and studios are searched separately.
 PROPERTY_TYPES = ["apartamento", "apartaestudio", "casa", "oficina"]
+# URL names. Where a name is ambiguous the site needs the department: plain "caldas" is the whole
+# department of Caldas (Manizales), so the Antioquia municipalities are named explicitly. Search
+# pages also show a few listings from neighbouring towns; each row keeps its own "city".
 CITIES = [
     "bogota", "medellin", "envigado", "sabaneta", "itagui", "bello",
-    "la-estrella", "caldas", "copacabana", "girardota", "barbosa",
+    "la-estrella", "caldas-antioquia", "copacabana", "girardota", "barbosa-antioquia",
 ]
 
 DELAY_SECONDS = 3.0     # normal pause between requests, plus up to 50% random jitter
 MAX_DELAY_SECONDS = 30  # the pause grows up to this while the site answers "too many requests"
 RETRIES = 3
 MAX_THROTTLED = 15      # stop the run after this many "too many requests" answers
-MAX_REQUESTS = {"sweep": 2_000, "locate": 600}  # per run, whatever the time budget
+MAX_REQUESTS = {"session": 450}  # per session, whatever the time budget
 
 DATA_DIR = Path("data/metrocuadrado")
 LISTINGS_FILE = DATA_DIR / "listings.csv"
@@ -89,10 +93,6 @@ AMENITY_KEYS = [
 ]
 
 log = logging.getLogger("metrocuadrado")
-
-
-class Blocked(Exception):
-    """The site is refusing us: stop the run."""
 
 
 # Signs of a bot-check page served instead of the real one (the site uses Imperva/Incapsula).
@@ -309,14 +309,6 @@ def slug(name: str | None) -> str | None:
     return text or None
 
 
-@dataclass
-class Coverage:
-    site_total: int = 0
-    requests: int = 0
-    complete_slices: int = 0
-    partial_slices: int = 0
-
-
 def search_url(search_type: str, city: str, neighborhood: str | None = None, stratum: int | None = None) -> str:
     path = f"{BASE_URL}/{search_type}/venta/{city}/"
     if neighborhood:
@@ -326,75 +318,251 @@ def search_url(search_type: str, city: str, neighborhood: str | None = None, str
     return path
 
 
-def sweep_search(fetcher: Fetcher, search_type: str, city: str, known_neighborhoods: set[str],
-                 deadline: float) -> tuple[list[dict], Coverage] | None:
-    """Every listing of one city and type that the site's search pages can show.
+# ---- The plan: the small searches ("slices") that together cover each city and type.
+#
+# A search page shows at most about 50 results. A city whose search has more is covered by
+# smaller searches: by stratum, by neighbourhood, and by neighbourhood and stratum where a
+# neighbourhood alone still overflows. The plan remembers every slice, so a session goes straight
+# to the slices that are due instead of rediscovering how to split each city.
 
-    A search page shows at most about 50 results, so a search with more is split: first by
-    stratum, then by neighbourhood (names learned from the results themselves), then by both.
-    None if the city's first page cannot be read.
-    """
-    rows: dict[str, dict] = {}
-    names: set[str] = set(known_neighborhoods)
-    coverage = Coverage()
+SLICES_FILE = DATA_DIR / "slices.csv"
+SESSIONS_FILE = DATA_DIR / "sessions.csv"
+SLICE_COLUMNS = ["search_type", "city", "neighborhood", "stratum", "kind", "site_total", "shown",
+                 "last_read", "expanded"]
+SESSION_COLUMNS = ["date", "minutes", "requests", "throttled", "slices_read", "slices_due_left",
+                   "listings_seen", "new_listings", "located", "stopped"]
+KIND_ORDER = {"root": 0, "stratum": 1, "barrio": 2, "barrio_stratum": 3}
 
-    def query(neighborhood=None, stratum=None):
-        """Fetch one slice; True if the page held every result of the slice."""
-        html = fetcher.get(search_url(search_type, city, neighborhood, stratum))
-        coverage.requests += 1
-        if html is None:
-            return None, 0
-        results, total = search_results(html)
+REFRESH_DAYS = 14         # a slice is read again after this many days
+EMPTY_REFRESH_DAYS = 60   # ... or this many, if it had no results
+LOCATE_SHARE = 0.2        # share of a session's requests kept for coordinates
+LOCATE_PER_NEIGHBORHOOD = 10  # listings located per neighbourhood; the rest take its position
+
+
+def slice_key(row: dict) -> tuple:
+    return (row["search_type"], row["city"], row.get("neighborhood") or "", str(row.get("stratum") or ""))
+
+
+def new_slice(search_type: str, city: str, neighborhood: str = "", stratum: int | str = "") -> dict:
+    if neighborhood and stratum:
+        kind = "barrio_stratum"
+    elif neighborhood:
+        kind = "barrio"
+    elif stratum:
+        kind = "stratum"
+    else:
+        kind = "root"
+    return {"search_type": search_type, "city": city, "neighborhood": neighborhood, "stratum": str(stratum or ""),
+            "kind": kind, "site_total": "", "shown": "", "last_read": "", "expanded": "0"}
+
+
+def read_slices(path: Path = SLICES_FILE) -> dict[tuple, dict]:
+    if not path.exists():
+        return {}
+    with path.open(newline="", encoding="utf-8") as handle:
+        return {slice_key(row): row for row in csv.DictReader(handle)}
+
+
+def write_slices(slices: dict[tuple, dict], path: Path = SLICES_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=SLICE_COLUMNS, extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        for key in sorted(slices):
+            writer.writerow(slices[key])
+    tmp.replace(path)
+
+
+def due_date(row: dict) -> str:
+    """When a slice should be read next ("" = never read, so now)."""
+    if not row.get("last_read"):
+        return ""
+    days = EMPTY_REFRESH_DAYS if str(row.get("site_total")) == "0" else REFRESH_DAYS
+    return (date.fromisoformat(row["last_read"]) + timedelta(days=days)).isoformat()
+
+
+def due_slices(slices: dict[tuple, dict], types: list[str], cities: list[str], today: str) -> list[dict]:
+    """Slices to read now, most overdue first; parents before children on the same date."""
+    due = [row for row in slices.values()
+           if row["search_type"] in types and row["city"] in cities and due_date(row) <= today]
+    return sorted(due, key=lambda row: (due_date(row), KIND_ORDER[row["kind"]], slice_key(row)))
+
+
+def overflowing_root(slices: dict[tuple, dict], search_type: str, city: str) -> bool:
+    root = slices.get((search_type, city, "", ""))
+    return bool(root) and root.get("expanded") == "1"
+
+
+def add_slice(slices: dict[tuple, dict], row: dict) -> bool:
+    key = slice_key(row)
+    if key in slices:
+        return False
+    slices[key] = row
+    return True
+
+
+def neighborhood_strata(listings: dict[str, dict], search_type: str, city: str, neighborhood: str) -> set[int]:
+    strata = set()
+    for row in listings.values():
+        if row.get("search_type") == search_type and row.get("search_city") == city and \
+                neighborhood in (slug(row.get("neighborhood")), slug(row.get("common_neighborhood"))):
+            stratum = _number(row.get("stratum"))
+            if isinstance(stratum, int) and 1 <= stratum <= 6:
+                strata.add(stratum)
+    return strata
+
+
+def expand(slices: dict[tuple, dict], row: dict, listings: dict[str, dict]) -> int:
+    """Add the smaller slices that cover an overflowing one; how many were new."""
+    search_type, city = row["search_type"], row["city"]
+    added = 0
+    if row["kind"] == "root":
+        for stratum in STRATA:
+            added += add_slice(slices, new_slice(search_type, city, stratum=stratum))
+        names = set()
+        for listing in listings.values():
+            if listing.get("search_type") == search_type and listing.get("search_city") == city:
+                names |= {slug(listing.get("neighborhood")), slug(listing.get("common_neighborhood"))}
+        for name in sorted(n for n in names if n):
+            added += add_slice(slices, new_slice(search_type, city, name))
+    elif row["kind"] == "barrio":
+        strata = neighborhood_strata(listings, search_type, city, row["neighborhood"]) or set(STRATA)
+        for stratum in sorted(strata):
+            added += add_slice(slices, new_slice(search_type, city, row["neighborhood"], stratum))
+    # Overflowing strata are covered by the neighbourhood slices; a neighbourhood and stratum that
+    # still overflows cannot be split further and stays partial.
+    row["expanded"] = "1"
+    return added
+
+
+def read_slice(fetcher: Fetcher, slices: dict[tuple, dict], row: dict, listings: dict[str, dict],
+               seen: dict[str, dict], today: str) -> bool:
+    """Read one slice: keep its listings, learn neighbourhood names, split it if it overflows.
+    False if the page could not be read."""
+    stratum = int(row["stratum"]) if row.get("stratum") else None
+    html = fetcher.get(search_url(row["search_type"], row["city"], row.get("neighborhood") or None, stratum))
+    if html is None:
+        if fetcher.stopped:
+            return False
+        # 404: the slug or combination does not exist (any more). Read again much later.
+        row.update(site_total="0", shown="0", last_read=today)
+        return True
+    results, total = search_results(html)
+    row.update(site_total=str(total), shown=str(len(results)), last_read=today)
+    for result in results:
+        if is_wanted(result):
+            listing = listing_row(result, row["search_type"], row["city"])
+            seen[listing["id"]] = listing
+            listings.setdefault(listing["id"], {})  # so expand() sees names learned today
+            listings[listing["id"]] = {**listings[listing["id"]], **listing}
+    if len(results) < total and row.get("expanded") != "1":
+        expand(slices, row, listings)
+    # Names learned on any page of a city whose root overflows become slices of their own.
+    if overflowing_root(slices, row["search_type"], row["city"]):
         for result in results:
             for name in (result.get("mbarrio"), result.get("mnombrecomunbarrio")):
                 if slug(name):
-                    names.add(slug(name))
-            if is_wanted(result):
-                rows[result["midinmueble"]] = listing_row(result, search_type, city)
-        complete = len(results) >= total
-        if complete:
-            coverage.complete_slices += 1
-        return complete, total
+                    add_slice(slices, new_slice(row["search_type"], row["city"], slug(name)))
+    return True
 
-    complete, total = query()
-    if complete is None:
-        return None
-    coverage.site_total = total
-    if complete:
-        return list(rows.values()), coverage
 
-    # Split by stratum; remember which strata still overflow.
-    overflowing = []
-    for stratum in STRATA:
-        if time.monotonic() >= deadline:
+def to_locate(listings: dict[str, dict], cities: list[str]) -> list[dict]:
+    """Listings to fetch coordinates for: until a neighbourhood has LOCATE_PER_NEIGHBORHOOD
+    located listings, then none of it (the rest take the neighbourhood's position). Listings
+    without a neighbourhood are always located. Newest first."""
+    located: dict[tuple, int] = {}
+    for row in listings.values():
+        if row.get("lat"):
+            key = (row.get("search_city"), slug(row.get("neighborhood")))
+            located[key] = located.get(key, 0) + 1
+    pending = [row for row in listings.values()
+               if not row.get("lat") and row.get("search_city") in cities and row.get("link")
+               and int(row.get("locate_attempts") or 0) < MAX_LOCATE_ATTEMPTS]
+    pending.sort(key=lambda row: (row.get("last_seen") or "", row["id"]), reverse=True)
+    chosen = []
+    for row in pending:
+        key = (row.get("search_city"), slug(row.get("neighborhood")))
+        if key[1] and located.get(key, 0) >= LOCATE_PER_NEIGHBORHOOD:
+            continue
+        located[key] = located.get(key, 0) + 1  # count it as planned
+        chosen.append(row)
+    return chosen
+
+
+def append_session(record: dict) -> None:
+    new_file = not SESSIONS_FILE.exists()
+    SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with SESSIONS_FILE.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=SESSION_COLUMNS, lineterminator="\n")
+        if new_file:
+            writer.writeheader()
+        writer.writerow(record)
+
+
+def run_session(types: list[str], cities: list[str], minutes: float, max_requests: int | None = None) -> int:
+    """One short session: read the slices that are due (oldest first), then fetch coordinates
+    for a sample of new listings, within the time budget and the request cap."""
+    today = date.today().isoformat()
+    cap = max_requests or MAX_REQUESTS["session"]
+    fetcher = Fetcher.create(max_requests=cap)
+    started = time.monotonic()
+    deadline = started + minutes * 60
+    listings = read_listings()
+    known_before = set(listings)
+    slices = read_slices()
+    for search_type in types:
+        for city in cities:
+            add_slice(slices, new_slice(search_type, city))
+
+    # 1. Search pages, keeping LOCATE_SHARE of the requests and time for coordinates.
+    sweep_cap = int(cap * (1 - LOCATE_SHARE))
+    sweep_deadline = started + minutes * 60 * (1 - LOCATE_SHARE)
+    seen: dict[str, dict] = {}
+    read = 0
+    while not fetcher.stopped and fetcher.requests_made < sweep_cap and time.monotonic() < sweep_deadline:
+        due = due_slices(slices, types, cities, today)
+        if not due:
             break
-        done, stratum_total = query(stratum=stratum)
-        if done is False:
-            overflowing.append(stratum)
+        if read_slice(fetcher, slices, due[0], listings, seen, today):
+            read += 1
+    left = len(due_slices(slices, types, cities, today))
 
-    # Split by neighbourhood, learning new names as results come in.
-    queried: set[str] = set()
-    while time.monotonic() < deadline:
-        pending = sorted(names - queried)
-        if not pending:
+    # The search rows were folded into ``listings`` as they came; merge sets the dates.
+    stored = {key: value for key, value in listings.items() if key in known_before}
+    listings = merge(stored, list(seen.values()), today)
+
+    # 2. Coordinates, with what is left (all of it if no slice was due).
+    located = 0
+    for index, row in enumerate(to_locate(listings, cities)):
+        if fetcher.stopped or time.monotonic() >= deadline or fetcher.requests_made >= cap:
             break
-        for neighborhood in pending:
-            if time.monotonic() >= deadline:
-                break
-            queried.add(neighborhood)
-            done, _ = query(neighborhood=neighborhood)
-            if done is False:
-                for stratum in overflowing:
-                    if time.monotonic() >= deadline:
-                        break
-                    done_both, _ = query(neighborhood=neighborhood, stratum=stratum)
-                    if done_both is False:
-                        coverage.partial_slices += 1
+        html = fetcher.get(BASE_URL + row["link"])
+        if fetcher.stopped:
+            break  # not the listing's fault: do not count an attempt
+        row["locate_attempts"] = int(row.get("locate_attempts") or 0) + 1
+        position = listing_coordinates(html) if html else None
+        if position:
+            row["lat"], row["lon"] = position
+            row["located_on"] = today
+            located += 1
 
-    log.info("%s/%s: %d of %d listings (%.0f%%) with %d requests",
-             search_type, city, len(rows), coverage.site_total,
-             100 * len(rows) / max(coverage.site_total, 1), coverage.requests)
-    return list(rows.values()), coverage
+    write_listings(listings)
+    write_slices(slices)
+    if seen:
+        write_sightings(list(seen.values()), today)
+    append_session({"date": today, "minutes": round((time.monotonic() - started) / 60, 1),
+                    "requests": fetcher.requests_made, "throttled": fetcher.throttled, "slices_read": read,
+                    "slices_due_left": left, "listings_seen": len(seen),
+                    "new_listings": len(set(seen) - known_before), "located": located,
+                    "stopped": fetcher.stopped or ""})
+    log.info("Session done: %d slices read (%d still due), %d listings seen (%d new), %d located, "
+             "%d requests (%d throttled) in %.0f min", read, left, len(seen), len(set(seen) - known_before),
+             located, fetcher.requests_made, fetcher.throttled, (time.monotonic() - started) / 60)
+    if fetcher.stopped:
+        log.error("The session stopped early: %s. What it collected was saved.", fetcher.stopped)
+        return 1
+    return 0
 
 
 def read_listings(path: Path = LISTINGS_FILE) -> dict[str, dict]:
@@ -431,98 +599,20 @@ def merge(listings: dict[str, dict], seen: list[dict], today: str) -> dict[str, 
 
 
 def write_sightings(seen: list[dict], today: str) -> Path:
+    """Listings seen today, merged with any earlier session of the same day."""
     SIGHTINGS_DIR.mkdir(parents=True, exist_ok=True)
     path = SIGHTINGS_DIR / f"{today}.csv.gz"
+    rows = {}
+    if path.exists():
+        with gzip.open(path, "rt", newline="", encoding="utf-8") as handle:
+            rows = {row["id"]: row for row in csv.DictReader(handle)}
+    rows.update({row["id"]: row for row in seen})
     with gzip.open(path, "wt", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=SIGHTING_COLUMNS, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
-        for row in sorted(seen, key=lambda r: r["id"]):
-            writer.writerow(row)
+        for key in sorted(rows):
+            writer.writerow(rows[key])
     return path
-
-
-COVERAGE_FILE = DATA_DIR / "sweeps.csv"
-COVERAGE_COLUMNS = ["date", "search_type", "search_city", "site_total", "collected", "requests",
-                    "complete_slices", "partial_slices"]
-
-
-def known_neighborhoods(listings: dict[str, dict], search_type: str, city: str) -> set[str]:
-    names = set()
-    for row in listings.values():
-        if row.get("search_type") == search_type and row.get("search_city") == city:
-            for name in (row.get("neighborhood"), row.get("common_neighborhood")):
-                if slug(name):
-                    names.add(slug(name))
-    return names
-
-
-def append_coverage(records: list[dict]) -> None:
-    new_file = not COVERAGE_FILE.exists()
-    COVERAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with COVERAGE_FILE.open("a", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=COVERAGE_COLUMNS, lineterminator="\n")
-        if new_file:
-            writer.writeheader()
-        writer.writerows(records)
-
-
-def run_sweep(types: list[str], cities: list[str], minutes: float) -> int:
-    fetcher = Fetcher.create(max_requests=MAX_REQUESTS["sweep"])
-    today = date.today().isoformat()
-    stored = read_listings()
-    seen: dict[str, dict] = {}
-    failed, records = [], []
-    searches = [(t, c) for t in types for c in cities]
-    started = time.monotonic()
-    # Share the time budget in proportion to each search's size; time a search does not use
-    # carries over to the next ones.
-    sizes = {}
-    for search_type, city in searches:
-        html = fetcher.get(search_url(search_type, city))
-        sizes[(search_type, city)] = search_results(html)[1] if html else None
-    known = sorted(size for size in sizes.values() if size is not None)
-    fallback = known[len(known) // 2] if known else 1
-    sizes = {key: fallback if size is None else size for key, size in sizes.items()}
-    total_size = max(sum(sizes.values()), 1)
-    budget_left = minutes * 60 - (time.monotonic() - started)
-    size_left = total_size
-    for search_type, city in searches:
-        if fetcher.stopped:
-            failed.append(f"{search_type}/{city}")
-            continue
-        share = sizes[(search_type, city)] / size_left if size_left else 1.0
-        slice_start = time.monotonic()
-        deadline = slice_start + max(budget_left, 0) * share
-        size_left -= sizes[(search_type, city)]
-        result = sweep_search(fetcher, search_type, city, known_neighborhoods(stored, search_type, city), deadline)
-        budget_left -= time.monotonic() - slice_start
-        if result is None:
-            failed.append(f"{search_type}/{city}")
-            continue
-        rows, coverage = result
-        for row in rows:
-            seen.setdefault(row["id"], row)
-        records.append({"date": today, "search_type": search_type, "search_city": city,
-                        "site_total": coverage.site_total, "collected": len(rows), "requests": coverage.requests,
-                        "complete_slices": coverage.complete_slices, "partial_slices": coverage.partial_slices})
-    if not seen:
-        log.error("No listings collected; not writing anything%s",
-                  f" (stopped: {fetcher.stopped})" if fetcher.stopped else "")
-        return 1
-    listings = merge(stored, list(seen.values()), today)
-    write_listings(listings)
-    path = write_sightings(list(seen.values()), today)
-    append_coverage(records)
-    log.info("Sweep done: %d listings seen, %d stored in total, %d requests (%d throttled) in %.0f min; wrote %s",
-             len(seen), len(listings), fetcher.requests_made, fetcher.throttled,
-             (time.monotonic() - started) / 60, path)
-    if failed:
-        log.error("Searches that failed: %s", ", ".join(failed))
-    if fetcher.stopped:
-        log.error("The run stopped early: %s. Data collected so far was saved.", fetcher.stopped)
-        return 1
-    # Fail the run only when most searches failed, so one bad city does not lose the rest.
-    return 1 if len(failed) > len(searches) // 2 else 0
 
 
 _COORDINATES = re.compile(r'"coordinates":\{"lon":(-?[\d.]+),"lat":(-?[\d.]+)\}')
@@ -541,59 +631,17 @@ def listing_coordinates(html: str) -> tuple[float, float] | None:
 MAX_LOCATE_ATTEMPTS = 3
 
 
-def run_locate(minutes: float, max_listings: int | None) -> int:
-    """Fetch coordinates for listings without them, newest first, until the budget runs out."""
-    listings = read_listings()
-    pending = [row for row in listings.values()
-               if not row.get("lat") and int(row.get("locate_attempts") or 0) < MAX_LOCATE_ATTEMPTS]
-    pending.sort(key=lambda row: row.get("last_seen", ""), reverse=True)
-    if max_listings is not None:
-        pending = pending[:max_listings]
-    log.info("%d listings need coordinates", len(pending))
-    fetcher = Fetcher.create(max_requests=MAX_REQUESTS["locate"])
-    deadline = time.monotonic() + minutes * 60
-    located = 0
-    today = date.today().isoformat()
-    for index, row in enumerate(pending):
-        if time.monotonic() >= deadline:
-            log.info("Time budget reached after %d listings", index)
-            break
-        html = fetcher.get(BASE_URL + row["link"])
-        if fetcher.stopped:
-            break  # not the listing's fault: do not count an attempt
-        row["locate_attempts"] = int(row.get("locate_attempts") or 0) + 1
-        position = listing_coordinates(html) if html else None
-        if position:
-            row["lat"], row["lon"] = position
-            row["located_on"] = today
-            located += 1
-        if (index + 1) % 200 == 0:
-            write_listings(listings)  # keep progress if the job is cancelled
-    write_listings(listings)
-    remaining = sum(1 for row in listings.values()
-                    if not row.get("lat") and int(row.get("locate_attempts") or 0) < MAX_LOCATE_ATTEMPTS)
-    log.info("Located %d listings with %d requests; %d still pending", located, fetcher.requests_made, remaining)
-    if fetcher.stopped:
-        log.error("The run stopped early: %s. Coordinates found so far were saved.", fetcher.stopped)
-        return 1
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    sweep = commands.add_parser("sweep", help="read every search page")
-    sweep.add_argument("--types", nargs="+", default=PROPERTY_TYPES, choices=PROPERTY_TYPES)
-    sweep.add_argument("--cities", nargs="+", default=CITIES)
-    sweep.add_argument("--minutes", type=float, default=150, help="time budget for the whole sweep")
-    locate = commands.add_parser("locate", help="fetch coordinates for new listings")
-    locate.add_argument("--minutes", type=float, default=60, help="time budget")
-    locate.add_argument("--max-listings", type=int)
+    session = commands.add_parser("session", help="one short session: due slices, then coordinates")
+    session.add_argument("--types", nargs="+", default=PROPERTY_TYPES, choices=PROPERTY_TYPES)
+    session.add_argument("--cities", nargs="+", default=CITIES)
+    session.add_argument("--minutes", type=float, default=30, help="time budget")
+    session.add_argument("--max-requests", type=int, help=f"request cap (default {MAX_REQUESTS['session']})")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    if args.command == "sweep":
-        return run_sweep(args.types, args.cities, args.minutes)
-    return run_locate(args.minutes, args.max_listings)
+    return run_session(args.types, args.cities, args.minutes, args.max_requests)
 
 
 if __name__ == "__main__":
