@@ -1,14 +1,17 @@
 name: Metrocuadrado listings
 run-name: ${{ github.event_name == 'workflow_dispatch' && format('Metrocuadrado {0}', inputs.task) || 'Metrocuadrado' }}
 
-# One weekly sweep of the search pages (plain HTTP, no browser, at most 2 hours), plus a daily job
-# that fetches coordinates for listings that do not have them yet (at most 15 minutes). Worst
-# case about 1,000 Actions minutes a month; less once the coordinate backlog is done.
-# For the first backlog, run "locate" by hand with a large budget while the repo is public.
+# The search pages are swept once a week in two short sessions (plain HTTP, no browser, at most
+# 90 minutes and 2,000 requests each): Bogotá on Sunday, the Valle de Aburrá on Wednesday. A daily
+# job fetches coordinates for new listings (at most 15 minutes and 600 requests). Worst case about
+# 1,000 Actions minutes a month. At most one session a day.
+# Keep runs short: the site rate-limits, and long sessions from one address risk a block. Do not
+# raise the budgets to clear the coordinate backlog faster; the daily job works through it.
 on:
   schedule:
-    - cron: '0 6 * * 0'    # Sunday 06:00 UTC: full sweep, then coordinates
-    - cron: '0 7 * * 1-6'  # Monday to Saturday 07:00 UTC: coordinates only
+    - cron: '0 6 * * 0'    # Sunday 06:00 UTC (01:00 in Colombia): Bogotá sweep
+    - cron: '0 6 * * 3'    # Wednesday 06:00 UTC: Valle de Aburrá sweep
+    - cron: '0 7 * * 1,2,4,5,6'  # other days 07:00 UTC: coordinates only
   workflow_dispatch:
     inputs:
       task:
@@ -17,9 +20,13 @@ on:
         type: choice
         options: [sweep, locate]
       minutes:
-        description: 'Time budget in minutes for that task'
+        description: 'Time budget in minutes for that task (keep it short)'
         required: false
-        default: '60'
+        default: '30'
+      cities:
+        description: 'Cities to sweep, separated by spaces (sweep only)'
+        required: false
+        default: 'bogota medellin envigado sabaneta itagui bello la-estrella caldas copacabana girardota barbosa'
 
 # Runs never overlap, so their commits cannot conflict.
 concurrency:
@@ -44,14 +51,21 @@ jobs:
         run: pip install requests==2.32.3
 
       - name: Sweep search pages
-        if: (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 0') || (github.event_name == 'workflow_dispatch' && inputs.task == 'sweep')
-        run: python src/metrocuadrado_sweep.py sweep --minutes ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || '120' }}
+        id: sweep
+        if: (github.event_name == 'schedule' && startsWith(github.event.schedule, '0 6 ')) || (github.event_name == 'workflow_dispatch' && inputs.task == 'sweep')
+        run: >-
+          python src/metrocuadrado_sweep.py sweep
+          --minutes ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || '90' }}
+          --cities ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 3') && 'medellin envigado sabaneta itagui bello la-estrella caldas copacabana girardota barbosa' || (github.event_name == 'schedule' && 'bogota') || inputs.cities }}
 
+      # Never in the same session as a sweep (one short session a day), and the commit step
+      # still runs if a step stops early, so what was collected is saved.
       - name: Fetch coordinates for new listings
-        if: github.event_name == 'schedule' || inputs.task == 'locate'
-        run: python src/metrocuadrado_sweep.py locate --minutes ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || (github.event.schedule == '0 6 * * 0' && '30' || '15') }}
+        if: ${{ !cancelled() && ((github.event_name == 'schedule' && startsWith(github.event.schedule, '0 7 ')) || inputs.task == 'locate') }}
+        run: python src/metrocuadrado_sweep.py locate --minutes ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || '15' }}
 
       - name: Commit data
+        if: ${{ !cancelled() }}
         run: |
           git config user.name "AldeaAI"
           git config user.email "AldeaAI@protonmail.com"

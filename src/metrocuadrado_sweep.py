@@ -18,6 +18,11 @@ Data, under data/metrocuadrado/:
     sweeps.csv                 per sweep, city and type: the site's total and how many were collected
 
 Run both with:  python src/metrocuadrado_sweep.py sweep && python src/metrocuadrado_sweep.py locate
+
+Politeness, so the site has no reason to block us: one request at a time, about 3 to 4.5 s apart;
+robots.txt is read first and obeyed; "too many requests" answers are waited out (Retry-After)
+and slow everything down; a run stops for good, keeping what it collected, at the first sign of a
+block (403, a bot-check page, throttling that does not clear) and after a fixed number of requests.
 """
 
 from __future__ import annotations
@@ -32,7 +37,8 @@ import re
 import sys
 import time
 import unicodedata
-from dataclasses import dataclass
+import urllib.robotparser
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
@@ -53,8 +59,11 @@ CITIES = [
     "la-estrella", "caldas", "copacabana", "girardota", "barbosa",
 ]
 
-DELAY_SECONDS = 1.0     # pause between requests, plus up to 50% random jitter
+DELAY_SECONDS = 3.0     # normal pause between requests, plus up to 50% random jitter
+MAX_DELAY_SECONDS = 30  # the pause grows up to this while the site answers "too many requests"
 RETRIES = 3
+MAX_THROTTLED = 15      # stop the run after this many "too many requests" answers
+MAX_REQUESTS = {"sweep": 2_000, "locate": 600}  # per run, whatever the time budget
 
 DATA_DIR = Path("data/metrocuadrado")
 LISTINGS_FILE = DATA_DIR / "listings.csv"
@@ -82,23 +91,80 @@ AMENITY_KEYS = [
 log = logging.getLogger("metrocuadrado")
 
 
+class Blocked(Exception):
+    """The site is refusing us: stop the run."""
+
+
+# Signs of a bot-check page served instead of the real one (the site uses Imperva/Incapsula).
+CHALLENGE_MARKERS = ("_Incapsula_Resource", "Incapsula incident", "Request unsuccessful")
+
+
 @dataclass
 class Fetcher:
-    """Polite HTTP client: one request at a time, a pause between requests, retries with backoff."""
+    """Polite HTTP client.
+
+    One request at a time with a pause between requests. On 429 (too many requests) or 503 it
+    waits as long as Retry-After asks (or a minute) and doubles its pause; each success shrinks the
+    pause back towards a floor that each throttled answer raises by half. It stops for good (``stopped`` holds the reason, and every
+    later ``get`` returns None without a request) on a 403, a bot-check page, throttling that
+    outlasts the retries, too many throttled answers in the run, or the run's request cap.
+    URLs that robots.txt disallows are skipped.
+    """
 
     session: requests.Session
+    max_requests: int = 2_000
     requests_made: int = 0
+    throttled: int = 0
+    delay: float = DELAY_SECONDS
+    # Lowest pause for the rest of the run: raised each time the site throttles, so the run
+    # settles just under the site's limit instead of speeding up into it again.
+    floor: float = DELAY_SECONDS
+    stopped: str | None = None
+    robots: urllib.robotparser.RobotFileParser | None = field(default=None, repr=False)
     _last: float = 0.0
 
     @classmethod
-    def create(cls) -> "Fetcher":
+    def create(cls, max_requests: int = 2_000) -> "Fetcher":
         session = requests.Session()
         session.headers.update({"User-Agent": USER_AGENT, "Accept-Language": "es-CO,es;q=0.9"})
-        return cls(session)
+        fetcher = cls(session, max_requests=max_requests)
+        fetcher.load_robots()
+        return fetcher
+
+    def load_robots(self) -> None:
+        try:
+            response = self.session.get(BASE_URL + "/robots.txt", timeout=30)
+            self.requests_made += 1
+            self._last = time.monotonic()
+        except requests.RequestException as error:
+            log.warning("Could not read robots.txt (%s); going on with the default pace", error)
+            return
+        if response.status_code != 200:
+            return
+        robots = urllib.robotparser.RobotFileParser()
+        robots.parse(response.text.splitlines())
+        self.robots = robots
+        crawl_delay = robots.crawl_delay("*")
+        if crawl_delay and float(crawl_delay) > self.delay:
+            self.delay = self.floor = float(crawl_delay)
+            log.info("robots.txt asks for %s s between requests", crawl_delay)
+
+    def stop(self, reason: str) -> None:
+        if not self.stopped:
+            self.stopped = reason
+            log.error("Stopping the run: %s", reason)
 
     def get(self, url: str) -> str | None:
+        if self.stopped:
+            return None
+        if self.robots and not self.robots.can_fetch("*", url):
+            log.warning("robots.txt disallows %s; skipped", url)
+            return None
         for attempt in range(1, RETRIES + 1):
-            wait = self._last + DELAY_SECONDS * (1 + random.random() / 2) - time.monotonic()
+            if self.requests_made >= self.max_requests:
+                self.stop(f"request cap of {self.max_requests} reached")
+                return None
+            wait = self._last + self.delay * (1 + random.random() / 2) - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             self._last = time.monotonic()
@@ -107,14 +173,46 @@ class Fetcher:
                 response = self.session.get(url, timeout=30)
             except requests.RequestException as error:
                 log.warning("Attempt %d for %s failed: %s", attempt, url, error)
-            else:
-                if response.status_code == 200:
-                    return response.text
-                if response.status_code == 404:
+                time.sleep(10 * attempt)
+                continue
+            if response.status_code == 200:
+                if any(marker in response.text for marker in CHALLENGE_MARKERS) and "self.__next_f" not in response.text:
+                    self.stop(f"bot-check page instead of {url}")
                     return None
-                log.warning("Attempt %d for %s returned %d", attempt, url, response.status_code)
+                self.delay = max(self.floor, self.delay * 0.97)
+                return response.text
+            if response.status_code == 404:
+                return None
+            if response.status_code == 403:
+                self.stop(f"403 Forbidden for {url}")
+                return None
+            if response.status_code in (429, 503):
+                self.throttled += 1
+                if self.throttled >= MAX_THROTTLED:
+                    self.stop(f"{self.throttled} 'too many requests' answers in this run")
+                    return None
+                self.floor = min(MAX_DELAY_SECONDS, max(self.floor, self.delay * 1.5))
+                self.delay = min(MAX_DELAY_SECONDS, self.delay * 2)
+                pause = retry_after(response.headers.get("Retry-After"), default=60 * attempt)
+                log.warning("Attempt %d for %s returned %d; waiting %.0f s, pause now %.1f s",
+                            attempt, url, response.status_code, pause, self.delay)
+                time.sleep(pause)
+                self._last = time.monotonic()
+                if attempt == RETRIES:
+                    self.stop(f"still throttled after {RETRIES} attempts for {url}")
+                    return None
+                continue
+            log.warning("Attempt %d for %s returned %d", attempt, url, response.status_code)
             time.sleep(10 * attempt)
         return None
+
+
+def retry_after(header: str | None, default: float) -> float:
+    """Seconds to wait from a Retry-After header given in seconds, capped at 5 minutes."""
+    try:
+        return min(max(float(header), 1.0), 300.0)
+    except (TypeError, ValueError):
+        return default
 
 
 _FLIGHT_CHUNK = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)')
@@ -369,7 +467,7 @@ def append_coverage(records: list[dict]) -> None:
 
 
 def run_sweep(types: list[str], cities: list[str], minutes: float) -> int:
-    fetcher = Fetcher.create()
+    fetcher = Fetcher.create(max_requests=MAX_REQUESTS["sweep"])
     today = date.today().isoformat()
     stored = read_listings()
     seen: dict[str, dict] = {}
@@ -381,11 +479,17 @@ def run_sweep(types: list[str], cities: list[str], minutes: float) -> int:
     sizes = {}
     for search_type, city in searches:
         html = fetcher.get(search_url(search_type, city))
-        sizes[(search_type, city)] = search_results(html)[1] if html else 0
+        sizes[(search_type, city)] = search_results(html)[1] if html else None
+    known = sorted(size for size in sizes.values() if size is not None)
+    fallback = known[len(known) // 2] if known else 1
+    sizes = {key: fallback if size is None else size for key, size in sizes.items()}
     total_size = max(sum(sizes.values()), 1)
     budget_left = minutes * 60 - (time.monotonic() - started)
     size_left = total_size
     for search_type, city in searches:
+        if fetcher.stopped:
+            failed.append(f"{search_type}/{city}")
+            continue
         share = sizes[(search_type, city)] / size_left if size_left else 1.0
         slice_start = time.monotonic()
         deadline = slice_start + max(budget_left, 0) * share
@@ -402,16 +506,21 @@ def run_sweep(types: list[str], cities: list[str], minutes: float) -> int:
                         "site_total": coverage.site_total, "collected": len(rows), "requests": coverage.requests,
                         "complete_slices": coverage.complete_slices, "partial_slices": coverage.partial_slices})
     if not seen:
-        log.error("No listings collected; not writing anything")
+        log.error("No listings collected; not writing anything%s",
+                  f" (stopped: {fetcher.stopped})" if fetcher.stopped else "")
         return 1
     listings = merge(stored, list(seen.values()), today)
     write_listings(listings)
     path = write_sightings(list(seen.values()), today)
     append_coverage(records)
-    log.info("Sweep done: %d listings seen, %d stored in total, %d requests in %.0f min; wrote %s",
-             len(seen), len(listings), fetcher.requests_made, (time.monotonic() - started) / 60, path)
+    log.info("Sweep done: %d listings seen, %d stored in total, %d requests (%d throttled) in %.0f min; wrote %s",
+             len(seen), len(listings), fetcher.requests_made, fetcher.throttled,
+             (time.monotonic() - started) / 60, path)
     if failed:
         log.error("Searches that failed: %s", ", ".join(failed))
+    if fetcher.stopped:
+        log.error("The run stopped early: %s. Data collected so far was saved.", fetcher.stopped)
+        return 1
     # Fail the run only when most searches failed, so one bad city does not lose the rest.
     return 1 if len(failed) > len(searches) // 2 else 0
 
@@ -441,7 +550,7 @@ def run_locate(minutes: float, max_listings: int | None) -> int:
     if max_listings is not None:
         pending = pending[:max_listings]
     log.info("%d listings need coordinates", len(pending))
-    fetcher = Fetcher.create()
+    fetcher = Fetcher.create(max_requests=MAX_REQUESTS["locate"])
     deadline = time.monotonic() + minutes * 60
     located = 0
     today = date.today().isoformat()
@@ -450,6 +559,8 @@ def run_locate(minutes: float, max_listings: int | None) -> int:
             log.info("Time budget reached after %d listings", index)
             break
         html = fetcher.get(BASE_URL + row["link"])
+        if fetcher.stopped:
+            break  # not the listing's fault: do not count an attempt
         row["locate_attempts"] = int(row.get("locate_attempts") or 0) + 1
         position = listing_coordinates(html) if html else None
         if position:
@@ -462,6 +573,9 @@ def run_locate(minutes: float, max_listings: int | None) -> int:
     remaining = sum(1 for row in listings.values()
                     if not row.get("lat") and int(row.get("locate_attempts") or 0) < MAX_LOCATE_ATTEMPTS)
     log.info("Located %d listings with %d requests; %d still pending", located, fetcher.requests_made, remaining)
+    if fetcher.stopped:
+        log.error("The run stopped early: %s. Coordinates found so far were saved.", fetcher.stopped)
+        return 1
     return 0
 
 
