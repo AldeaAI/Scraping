@@ -56,30 +56,85 @@ def test_slug():
 
 
 class FakeFetcher:
-    """Serves search pages from a dict of URL -> (results, total); the site shows at most 2."""
+    """Serves canned search pages (at most 2 results shown per page, like the 50-result limit)."""
 
-    def __init__(self, pages):
-        self.pages, self.urls = pages, []
+    def __init__(self, pages, listing_pages=None):
+        self.pages, self.listing_pages, self.urls = pages, listing_pages or {}, []
+        self.stopped, self.requests_made, self.throttled = None, 0, 0
 
     def get(self, url):
         self.urls.append(url)
-        results, total = self.pages.get(url, ([], 0))
+        self.requests_made += 1
+        if url in self.listing_pages:
+            return self.listing_pages[url]
+        if url not in self.pages:
+            return None  # 404
+        results, total = self.pages[url]
         return search_page(results[:2], total)
 
 
-def test_overflowing_search_is_split_by_stratum_and_neighbourhood():
-    base = "https://www.metrocuadrado.com/apartamento/venta/medellin/"
+BASE = "https://www.metrocuadrado.com/apartamento/venta/medellin/"
+
+
+def test_overflowing_slices_are_split_and_remembered():
     a, b, c = result("A", "LAURELES"), result("B", "BELEN"), result("C", "BELEN")
     fetcher = FakeFetcher({
-        base: ([a, b], 3),                         # overflows: 3 results, 2 shown
-        base + "estrato-5/": ([a, b], 3),          # still overflows
-        base + "laureles/": ([a], 1),
-        base + "belen/": ([b, c], 2),              # complete
+        BASE: ([a, b], 3),                      # overflows: 3 results, 2 shown
+        BASE + "laureles/": ([a], 1),
+        BASE + "belen/": ([b, c], 2),           # complete
     })
-    rows, coverage = m.sweep_search(fetcher, "apartamento", "medellin", set(), deadline=float("inf"))
-    assert {r["id"] for r in rows} == {"A", "B", "C"}
-    assert coverage.site_total == 3
-    assert base + "belen/" in fetcher.urls
+    slices = {m.slice_key(r): r for r in [m.new_slice("apartamento", "medellin")]}
+    listings, seen = {}, {}
+    today = "2026-12-08"
+    while due := m.due_slices(slices, ["apartamento"], ["medellin"], today):
+        assert m.read_slice(fetcher, slices, due[0], listings, seen, today)
+    assert set(seen) == {"A", "B", "C"}
+    kinds = sorted({row["kind"] for row in slices.values()})
+    assert kinds == ["barrio", "root", "stratum"]
+    assert slices[("apartamento", "medellin", "", "")]["expanded"] == "1"
+    assert slices[("apartamento", "medellin", "", "3")]["site_total"] == "0"  # 404 stratum: empty
+    # Nothing is due again until its refresh date.
+    assert m.due_slices(slices, ["apartamento"], ["medellin"], "2026-12-21") == []
+    due = m.due_slices(slices, ["apartamento"], ["medellin"], "2026-12-22")
+    assert due and all(row["site_total"] != "0" for row in due)  # empty slices wait 60 days
+
+
+def test_a_neighbourhood_that_overflows_is_split_by_its_strata():
+    slices = {}
+    row = m.new_slice("apartamento", "medellin", "laureles")
+    m.add_slice(slices, row)
+    listings = {"A": {"search_type": "apartamento", "search_city": "medellin", "neighborhood": "LAURELES", "stratum": "5"},
+                "B": {"search_type": "apartamento", "search_city": "medellin", "neighborhood": "Laureles", "stratum": "4"}}
+    assert m.expand(slices, row, listings) == 2
+    assert ("apartamento", "medellin", "laureles", "4") in slices and ("apartamento", "medellin", "laureles", "5") in slices
+
+
+def test_coordinates_are_sampled_per_neighbourhood():
+    listings = {}
+    for i in range(15):
+        listings[f"L{i}"] = {"id": f"L{i}", "search_city": "medellin", "neighborhood": "LAURELES", "link": f"/x/{i}",
+                             "lat": "6.2" if i < 8 else "", "last_seen": "2026-12-08"}
+    listings["N"] = {"id": "N", "search_city": "medellin", "neighborhood": "", "link": "/x/n", "lat": "", "last_seen": "2026-12-01"}
+    chosen = [row["id"] for row in m.to_locate(listings, ["medellin"])]
+    assert len([c for c in chosen if c.startswith("L")]) == 2  # 8 located + 2 = 10 per neighbourhood
+    assert "N" in chosen  # no neighbourhood: always located
+
+
+def test_session_end_to_end(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    a = result("A", "LAURELES", link="/inmueble/venta-apartamento-medellin/A")
+    listing_page = page('"coordinates":{"lon":-75.59,"lat":6.24}')
+    fake = FakeFetcher({BASE: ([a], 1)}, {m.BASE_URL + "/inmueble/venta-apartamento-medellin/A": listing_page})
+    monkeypatch.setattr(m.Fetcher, "create", classmethod(lambda cls, max_requests=0: fake))
+    assert m.run_session(["apartamento"], ["medellin"], minutes=1) == 0
+    listings = m.read_listings()
+    assert listings["A"]["lat"] == "6.24" and listings["A"]["first_seen"]
+    assert m.read_slices()[("apartamento", "medellin", "", "")]["shown"] == "1"
+    assert (tmp_path / "data/metrocuadrado/sessions.csv").exists()
+    # A second session the same day has nothing due and nothing to locate: no requests.
+    fake.urls.clear()
+    assert m.run_session(["apartamento"], ["medellin"], minutes=1) == 0
+    assert fake.urls == []
 
 
 def test_merge_keeps_first_seen_and_location():
