@@ -1,14 +1,21 @@
 name: Metrocuadrado listings
 run-name: ${{ github.event_name == 'workflow_dispatch' && 'Metrocuadrado session (manual)' || 'Metrocuadrado session' }}
 
-# One short session a day (plain HTTP, no browser): at most 30 minutes and 450 requests. Each
-# session reads the searches that are due (each about every two weeks, oldest first), then fetches
-# coordinates for a sample of new listings. About 1,000 Actions minutes a month.
-# Keep sessions short and never run two a day: the site rate-limits, and long sessions from one
-# address risk a block. A session that meets throttling or a block stops and saves what it has.
+# One short session a day (plain HTTP, no browser), at a different hour each day: six possible
+# slots, and the date picks one (the same day always picks the same slot, so never two sessions a
+# day). The other five starts end in seconds. Each session reads the searches that are due (each
+# about once a month, oldest first) and fetches coordinates for a sample of new listings.
+# The site allows about 120 requests before asking for a long break: the session then ends and
+# saves what it has, and the run stays green. The run fails only on signs of a block (403, bot check).
 on:
   schedule:
-    - cron: '0 6 * * *'    # every day 06:00 UTC (01:00 in Colombia)
+    # Slots in UTC (Colombia is UTC-5). GitHub often starts scheduled runs late, which adds variety.
+    - cron: '23 2 * * *'
+    - cron: '41 6 * * *'
+    - cron: '7 11 * * *'
+    - cron: '52 14 * * *'
+    - cron: '16 18 * * *'
+    - cron: '34 22 * * *'
   workflow_dispatch:
     inputs:
       minutes:
@@ -35,14 +42,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Scheduled runs: go ahead only in today's slot, and only if no session ran today.
+      - name: Today's slot
+        id: slot
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: python3 .github/today_slot.py >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-python@v7
+        if: steps.slot.outputs.go == 'true'
         with:
           python-version: '3.10'
 
       - name: Install dependencies
+        if: steps.slot.outputs.go == 'true'
         run: pip install requests==2.32.3
 
       - name: Collect
+        if: steps.slot.outputs.go == 'true'
         run: >-
           python src/metrocuadrado_sweep.py session
           --minutes ${{ inputs.minutes || '30' }}
@@ -50,7 +68,7 @@ jobs:
 
       # Runs even if the session stopped early, so what it collected is saved.
       - name: Commit data
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.slot.outputs.go == 'true' }}
         run: |
           git config user.name "AldeaAI"
           git config user.email "AldeaAI@protonmail.com"
