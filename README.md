@@ -5,18 +5,21 @@
 Collects metrocuadrado.com sale listings (for now Bogotá and the Valle de Aburrá; another city is one more name in `--cities`) with plain HTTP
 requests: no browser, one GitHub Actions job ([metrocuadrado.yml](.github/workflows/metrocuadrado.yml)).
 
-One **30-minute session a day** does all the work:
+One **short session a day** does all the work, at a different hour each day (one of six slots,
+drawn from the date). The site allows about 120 requests before asking for a long break; the session
+then ends and saves what it has, which is normal (the run stays green). A run fails only on signs of
+a block (403 or a bot-check page), so a failure email means something needs attention.
 
 - **Search pages.** A search page shows at most about 50 results and cannot be paged without the
   site's JavaScript, so a city with more is covered by smaller searches ("slices": by stratum, by
   neighbourhood, and by neighbourhood and stratum where needed). The slices are remembered in
   `slices.csv`; each session reads the ones that are due, oldest first. A slice is read again
-  after 14 days (60 if it was empty), so each city is refreshed about every two weeks, and new
-  listings appear within that time.
+  after 30 days (90 if it was empty): with about 95 slices a day, the whole plan (about 2,900
+  slices) is read about once a month, and new listings appear within that time.
 - **Coordinates.** Search results carry no position, so a listing's own page is fetched once for
   its coordinates, but only for a sample: up to 10 listings per neighbourhood (and every listing
-  without one). The others take their neighbourhood's position when the data is used. About a
-  fifth of each session's requests go to this.
+  without one). The others take their neighbourhood's position when the data is used. One request
+  in five goes to this, mixed with the searches, so every session locates some even if it ends early.
 
 **Not getting blocked.** The site rate-limits (HTTP 429 with Retry-After) and uses a bot-protection
 service, so the collector is deliberately slow and stops early rather than push through:

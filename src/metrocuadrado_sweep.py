@@ -7,9 +7,11 @@ amenities. A page cannot be paged further without the site's JavaScript, so a ci
 results is covered by smaller searches ("slices": by stratum, by neighbourhood, by both). The
 slices are remembered in slices.csv.
 
-Collection runs in short daily sessions. Each reads the slices that are due (each slice about every
-two weeks, oldest first) and then fetches coordinates for a sample of new listings: up to ten per
-neighbourhood, the rest take their neighbourhood's position downstream.
+Collection runs in one short session a day, at a different hour each day. Each reads the slices
+that are due (each slice about once a month, oldest first) and, in one request out of five, fetches
+coordinates for a sample of new listings: up to ten per neighbourhood, the rest take their
+neighbourhood's position downstream. The site allows about 120 requests before asking for a long
+break; the session then ends, which is normal.
 
 Data, under data/metrocuadrado/:
     listings.csv                 one row per listing ever seen: latest attributes, first/last seen, coordinates
@@ -67,6 +69,7 @@ DELAY_SECONDS = 3.0     # normal pause between requests, plus up to 50% random j
 MAX_DELAY_SECONDS = 30  # the pause grows up to this while the site answers "too many requests"
 RETRIES = 3
 MAX_THROTTLED = 15      # stop the run after this many "too many requests" answers
+LONG_WAIT_SECONDS = 60  # a "too many requests" asking for at least this long ends the session
 MAX_REQUESTS = {"session": 450}  # per session, whatever the time budget
 
 DATA_DIR = Path("data/metrocuadrado")
@@ -120,6 +123,8 @@ class Fetcher:
     # settles just under the site's limit instead of speeding up into it again.
     floor: float = DELAY_SECONDS
     stopped: str | None = None
+    # True when the stop is a sign of a block (403, bot-check page), not the site's usual limit.
+    blocked: bool = False
     robots: urllib.robotparser.RobotFileParser | None = field(default=None, repr=False)
     _last: float = 0.0
 
@@ -149,9 +154,10 @@ class Fetcher:
             self.delay = self.floor = float(crawl_delay)
             log.info("robots.txt asks for %s s between requests", crawl_delay)
 
-    def stop(self, reason: str) -> None:
+    def stop(self, reason: str, blocked: bool = False) -> None:
         if not self.stopped:
             self.stopped = reason
+            self.blocked = blocked
             log.error("Stopping the run: %s", reason)
 
     def get(self, url: str) -> str | None:
@@ -177,14 +183,14 @@ class Fetcher:
                 continue
             if response.status_code == 200:
                 if any(marker in response.text for marker in CHALLENGE_MARKERS) and "self.__next_f" not in response.text:
-                    self.stop(f"bot-check page instead of {url}")
+                    self.stop(f"bot-check page instead of {url}", blocked=True)
                     return None
                 self.delay = max(self.floor, self.delay * 0.97)
                 return response.text
             if response.status_code == 404:
                 return None
             if response.status_code == 403:
-                self.stop(f"403 Forbidden for {url}")
+                self.stop(f"403 Forbidden for {url}", blocked=True)
                 return None
             if response.status_code in (429, 503):
                 self.throttled += 1
@@ -194,6 +200,10 @@ class Fetcher:
                 self.floor = min(MAX_DELAY_SECONDS, max(self.floor, self.delay * 1.5))
                 self.delay = min(MAX_DELAY_SECONDS, self.delay * 2)
                 pause = retry_after(response.headers.get("Retry-After"), default=60 * attempt)
+                if pause >= LONG_WAIT_SECONDS:
+                    # The site wants a long break: leave until the next session instead of insisting.
+                    self.stop(f"the site asked for a {pause:.0f} s break after {self.requests_made} requests")
+                    return None
                 log.warning("Attempt %d for %s returned %d; waiting %.0f s, pause now %.1f s",
                             attempt, url, response.status_code, pause, self.delay)
                 time.sleep(pause)
@@ -333,9 +343,11 @@ SESSION_COLUMNS = ["date", "minutes", "requests", "throttled", "slices_read", "s
                    "listings_seen", "new_listings", "located", "stopped"]
 KIND_ORDER = {"root": 0, "stratum": 1, "barrio": 2, "barrio_stratum": 3}
 
-REFRESH_DAYS = 14         # a slice is read again after this many days
-EMPTY_REFRESH_DAYS = 60   # ... or this many, if it had no results
-LOCATE_SHARE = 0.2        # share of a session's requests kept for coordinates
+# The site allows about 120 requests a session before asking for a long break, so one daily
+# session reads about 95 slices: the whole plan (about 2,900 slices) in about a month.
+REFRESH_DAYS = 30         # a slice is read again after this many days
+EMPTY_REFRESH_DAYS = 90   # ... or this many, if it had no results
+LOCATE_EVERY = 5          # one request in this many fetches coordinates, so every session locates some
 LOCATE_PER_NEIGHBORHOOD = 10  # listings located per neighbourhood; the rest take its position
 
 
@@ -501,8 +513,9 @@ def append_session(record: dict) -> None:
 
 
 def run_session(types: list[str], cities: list[str], minutes: float, max_requests: int | None = None) -> int:
-    """One short session: read the slices that are due (oldest first), then fetch coordinates
-    for a sample of new listings, within the time budget and the request cap."""
+    """One short session: read the slices that are due (oldest first) and fetch coordinates for a
+    sample of new listings, within the time budget and the request cap. Returns 1 only on signs
+    of a block; stopping at the site's request limit is a normal end."""
     today = date.today().isoformat()
     cap = max_requests or MAX_REQUESTS["session"]
     fetcher = Fetcher.create(max_requests=cap)
@@ -515,37 +528,44 @@ def run_session(types: list[str], cities: list[str], minutes: float, max_request
         for city in cities:
             add_slice(slices, new_slice(search_type, city))
 
-    # 1. Search pages, keeping LOCATE_SHARE of the requests and time for coordinates.
-    sweep_cap = int(cap * (1 - LOCATE_SHARE))
-    sweep_deadline = started + minutes * 60 * (1 - LOCATE_SHARE)
+    # Search pages, oldest due first, with one coordinates request in every LOCATE_EVERY. The
+    # session ends when nothing is left, at the time budget, at the cap, or when the site says so.
+    pending = to_locate(listings, cities)
+    found: dict[str, dict] = {}  # coordinates results, applied after the merge
     seen: dict[str, dict] = {}
     read = 0
-    while not fetcher.stopped and fetcher.requests_made < sweep_cap and time.monotonic() < sweep_deadline:
+    while not fetcher.stopped and fetcher.requests_made < cap and time.monotonic() < deadline:
         due = due_slices(slices, types, cities, today)
-        if not due:
-            break
-        if read_slice(fetcher, slices, due[0], listings, seen, today):
+        if not due and not pending:
+            pending = [row for row in to_locate(listings, cities) if row["id"] not in found]
+            if not pending:
+                break
+        locate_turn = not due or fetcher.requests_made % LOCATE_EVERY == LOCATE_EVERY - 1
+        if locate_turn and not pending:
+            # Listings found earlier in this session can be located too.
+            pending = [row for row in to_locate(listings, cities) if row["id"] not in found]
+        if pending and locate_turn:
+            row = pending.pop(0)
+            html = fetcher.get(BASE_URL + row["link"])
+            if fetcher.stopped:
+                break  # not the listing's fault: do not count an attempt
+            update = {"locate_attempts": int(row.get("locate_attempts") or 0) + 1}
+            position = listing_coordinates(html) if html else None
+            if position:
+                update.update(lat=position[0], lon=position[1], located_on=today)
+            found[row["id"]] = update
+            listings.get(row["id"], {}).update(update)  # counts toward its neighbourhood's sample now
+        elif read_slice(fetcher, slices, due[0], listings, seen, today):
             read += 1
     left = len(due_slices(slices, types, cities, today))
 
     # The search rows were folded into ``listings`` as they came; merge sets the dates.
     stored = {key: value for key, value in listings.items() if key in known_before}
     listings = merge(stored, list(seen.values()), today)
-
-    # 2. Coordinates, with what is left (all of it if no slice was due).
-    located = 0
-    for index, row in enumerate(to_locate(listings, cities)):
-        if fetcher.stopped or time.monotonic() >= deadline or fetcher.requests_made >= cap:
-            break
-        html = fetcher.get(BASE_URL + row["link"])
-        if fetcher.stopped:
-            break  # not the listing's fault: do not count an attempt
-        row["locate_attempts"] = int(row.get("locate_attempts") or 0) + 1
-        position = listing_coordinates(html) if html else None
-        if position:
-            row["lat"], row["lon"] = position
-            row["located_on"] = today
-            located += 1
+    for key, update in found.items():
+        if key in listings:
+            listings[key].update(update)
+    located = sum(1 for update in found.values() if "lat" in update)
 
     write_listings(listings)
     write_slices(slices)
@@ -559,9 +579,12 @@ def run_session(types: list[str], cities: list[str], minutes: float, max_request
     log.info("Session done: %d slices read (%d still due), %d listings seen (%d new), %d located, "
              "%d requests (%d throttled) in %.0f min", read, left, len(seen), len(set(seen) - known_before),
              located, fetcher.requests_made, fetcher.throttled, (time.monotonic() - started) / 60)
-    if fetcher.stopped:
-        log.error("The session stopped early: %s. What it collected was saved.", fetcher.stopped)
+    if fetcher.blocked:
+        log.error("Possible block: %s. The session stopped; what it collected was saved.", fetcher.stopped)
         return 1
+    if fetcher.stopped:
+        # The site's usual limit: a normal end, not a failure.
+        log.warning("The session ended early: %s. What it collected was saved.", fetcher.stopped)
     return 0
 
 

@@ -60,7 +60,7 @@ class FakeFetcher:
 
     def __init__(self, pages, listing_pages=None):
         self.pages, self.listing_pages, self.urls = pages, listing_pages or {}, []
-        self.stopped, self.requests_made, self.throttled = None, 0, 0
+        self.stopped, self.requests_made, self.throttled, self.blocked = None, 0, 0, False
 
     def get(self, url):
         self.urls.append(url)
@@ -94,9 +94,9 @@ def test_overflowing_slices_are_split_and_remembered():
     assert slices[("apartamento", "medellin", "", "")]["expanded"] == "1"
     assert slices[("apartamento", "medellin", "", "3")]["site_total"] == "0"  # 404 stratum: empty
     # Nothing is due again until its refresh date.
-    assert m.due_slices(slices, ["apartamento"], ["medellin"], "2026-12-21") == []
-    due = m.due_slices(slices, ["apartamento"], ["medellin"], "2026-12-22")
-    assert due and all(row["site_total"] != "0" for row in due)  # empty slices wait 60 days
+    assert m.due_slices(slices, ["apartamento"], ["medellin"], "2027-01-06") == []
+    due = m.due_slices(slices, ["apartamento"], ["medellin"], "2027-01-07")
+    assert due and all(row["site_total"] != "0" for row in due)  # empty slices wait 90 days
 
 
 def test_a_neighbourhood_that_overflows_is_split_by_its_strata():
@@ -150,7 +150,7 @@ def test_fetcher_backs_off_when_throttled(monkeypatch):
         def __init__(self, status, headers=None):
             self.status_code, self.headers, self.text = status, headers or {}, "ok"
 
-    answers = [Response(429, {"Retry-After": "7"}), Response(429), Response(200)]
+    answers = [Response(429, {"Retry-After": "7"}), Response(429, {"Retry-After": "5"}), Response(200)]
 
     class Session:
         def get(self, url, timeout):
@@ -161,7 +161,7 @@ def test_fetcher_backs_off_when_throttled(monkeypatch):
     fetcher = m.Fetcher(Session())
     assert fetcher.get("https://example.test/") == "ok"
     assert fetcher.throttled == 2
-    assert 7 in sleeps and 120 in sleeps  # Retry-After honoured, otherwise a minute per attempt
+    assert 7 in sleeps and 5 in sleeps  # short Retry-After waits are honoured
     # Pause doubled twice, then one success; the floor rose to 1.5x the pause before the 2nd throttle.
     assert fetcher.floor == pytest.approx(m.DELAY_SECONDS * 3)
     assert fetcher.delay == pytest.approx(m.DELAY_SECONDS * 4 * 0.97)
@@ -192,20 +192,21 @@ def test_fetcher_stops_for_good_on_403(monkeypatch):
     session = _Session([_Response(403)])
     fetcher = m.Fetcher(session)
     assert fetcher.get("https://example.test/a") is None
-    assert "403" in fetcher.stopped
+    assert "403" in fetcher.stopped and fetcher.blocked
     assert fetcher.get("https://example.test/b") is None and session.calls == 1  # no more requests
 
 
 def test_fetcher_stops_on_a_bot_check_page(monkeypatch):
     monkeypatch.setattr(m.time, "sleep", lambda s: None)
     fetcher = m.Fetcher(_Session([_Response(200, "<script src=/_Incapsula_Resource?x></script>")]))
-    assert fetcher.get("https://example.test/") is None and "bot-check" in fetcher.stopped
+    assert fetcher.get("https://example.test/") is None and "bot-check" in fetcher.stopped and fetcher.blocked
 
 
 def test_fetcher_stops_when_throttling_does_not_clear_and_at_the_cap(monkeypatch):
     monkeypatch.setattr(m.time, "sleep", lambda s: None)
-    fetcher = m.Fetcher(_Session([_Response(429)] * m.RETRIES))
+    fetcher = m.Fetcher(_Session([_Response(429, headers={"Retry-After": "2"})] * m.RETRIES))
     assert fetcher.get("https://example.test/") is None and "still throttled" in fetcher.stopped
+    assert not fetcher.blocked
 
     capped = m.Fetcher(_Session([_Response(200)] * 5), max_requests=2)
     assert capped.get("https://example.test/1") == "ok" and capped.get("https://example.test/2") == "ok"
@@ -219,3 +220,35 @@ def test_fetcher_obeys_robots_txt(monkeypatch):
     fetcher.robots = m.urllib.robotparser.RobotFileParser()
     fetcher.robots.parse(["User-agent: *", "Disallow: /private/"])
     assert fetcher.get("https://example.test/private/x") is None and session.calls == 0 and not fetcher.stopped
+
+
+def test_a_long_break_ends_the_session_at_once_and_is_not_a_failure(monkeypatch, tmp_path):
+    sleeps = []
+    monkeypatch.setattr(m.time, "sleep", sleeps.append)
+    session = _Session([_Response(429, headers={"Retry-After": "300"})])
+    fetcher = m.Fetcher(session)
+    assert fetcher.get("https://example.test/") is None
+    assert "300 s break" in fetcher.stopped and not fetcher.blocked
+    assert session.calls == 1 and 300 not in sleeps  # no waiting, no retries
+
+    # A session that meets the limit ends normally (0); a block is a failure (1).
+    monkeypatch.chdir(tmp_path)
+    limited = FakeFetcher({})
+    limited.stopped = "the site asked for a 300 s break after 120 requests"
+    monkeypatch.setattr(m.Fetcher, "create", classmethod(lambda cls, max_requests=0: limited))
+    assert m.run_session(["apartamento"], ["medellin"], minutes=1) == 0
+    limited.blocked = True
+    assert m.run_session(["apartamento"], ["medellin"], minutes=1) == 1
+
+
+def test_coordinates_are_mixed_with_the_searches(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    # Ten stored listings waiting for coordinates, and plenty of slices due.
+    m.write_listings({f"L{i}": {"id": f"L{i}", "search_city": "medellin", "link": f"/inmueble/L{i}",
+                                "neighborhood": f"Barrio {i}", "last_seen": "2026-12-01"} for i in range(10)})
+    pages = {BASE: ([result(f"R{i}", f"BARRIO {i}") for i in range(10)], 500)}
+    fake = FakeFetcher(pages)
+    monkeypatch.setattr(m.Fetcher, "create", classmethod(lambda cls, max_requests=0: fake))
+    m.run_session(["apartamento"], ["medellin"], minutes=1, max_requests=10)
+    listing_requests = [i for i, url in enumerate(fake.urls) if "/inmueble/" in url]
+    assert listing_requests == [4, 9]  # one in five, from the start of the session
