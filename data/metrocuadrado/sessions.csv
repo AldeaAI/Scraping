@@ -1,2 +1,3 @@
 date,minutes,requests,throttled,slices_read,slices_due_left,listings_seen,new_listings,located,stopped
 2026-12-08,26.4,125,4,120,2008,3156,3156,0,still throttled after 3 attempts for https://www.metrocuadrado.com/apartamento/venta/sabaneta/estrato-5/
+2026-12-09,26.7,125,4,120,2684,2245,1741,0,still throttled after 3 attempts for https://www.metrocuadrado.com/apartaestudio/venta/bogota/bosque-de-pinos-usaquen/
