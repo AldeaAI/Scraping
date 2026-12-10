@@ -76,7 +76,7 @@ jobs:
           git pull
           git add -A 
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
   ScrapeOffices_m2_la-estrella:
     if: (github.event_name == 'workflow_dispatch' && github.event.inputs.job_to_run == 'ScrapeOffices_m2_la-estrella') || (github.event_name == 'schedule' && github.event.schedule == '47 15 * * *')
@@ -122,7 +122,7 @@ jobs:
           git pull
           git add -A
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
   ScrapeOffices_m2_caldas:
     if: (github.event_name == 'workflow_dispatch' && github.event.inputs.job_to_run == 'ScrapeOffices_m2_caldas') || (github.event_name == 'schedule' && github.event.schedule == '7 16 * * *')
@@ -168,7 +168,7 @@ jobs:
           git pull
           git add -A
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
   ScrapeOffices_m2_sabaneta:
     if: (github.event_name == 'workflow_dispatch' && github.event.inputs.job_to_run == 'ScrapeOffices_m2_sabaneta') || (github.event_name == 'schedule' && github.event.schedule == '27 16 * * *')
@@ -214,7 +214,7 @@ jobs:
           git pull
           git add -A
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
   ScrapeOffices_m2_envigado:
     if: (github.event_name == 'workflow_dispatch' && github.event.inputs.job_to_run == 'ScrapeOffices_m2_envigado') || (github.event_name == 'schedule' && github.event.schedule == '47 16 * * *')
@@ -260,7 +260,7 @@ jobs:
           git pull
           git add -A
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
   ScrapeOffices_m2_itagui:
     if: (github.event_name == 'workflow_dispatch' && github.event.inputs.job_to_run == 'ScrapeOffices_m2_itagui') || (github.event_name == 'schedule' && github.event.schedule == '7 17 * * *')
@@ -306,7 +306,7 @@ jobs:
           git pull
           git add -A
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
   ScrapeOffices_m2_bello:
     if: (github.event_name == 'workflow_dispatch' && github.event.inputs.job_to_run == 'ScrapeOffices_m2_bello') || (github.event_name == 'schedule' && github.event.schedule == '27 17 * * *')
@@ -352,7 +352,7 @@ jobs:
           git pull
           git add -A
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
   ScrapeOffices_m2_copacabana:
     if: (github.event_name == 'workflow_dispatch' && github.event.inputs.job_to_run == 'ScrapeOffices_m2_copacabana') || (github.event_name == 'schedule' && github.event.schedule == '47 17 * * *')
@@ -398,7 +398,7 @@ jobs:
           git pull
           git add -A
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
   ScrapeOffices_m2_girardota:
     if: (github.event_name == 'workflow_dispatch' && github.event.inputs.job_to_run == 'ScrapeOffices_m2_girardota') || (github.event_name == 'schedule' && github.event.schedule == '7 18 * * *')
@@ -444,7 +444,7 @@ jobs:
           git pull
           git add -A
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
   ScrapeOffices_m2_barbosa:
     if: (github.event_name == 'workflow_dispatch' && github.event.inputs.job_to_run == 'ScrapeOffices_m2_barbosa') || (github.event_name == 'schedule' && github.event.schedule == '27 18 * * *')
@@ -490,6 +490,6 @@ jobs:
           git pull
           git add -A
           git diff --cached --quiet || git commit -m 'Created csv file for the Offices m2'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
        
