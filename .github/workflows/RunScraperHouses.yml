@@ -39,7 +39,7 @@ jobs:
           git config --global user.name "AldeaAI"
           git add -A 
           git diff --cached --quiet || git commit -m 'Created csv file for the houses'
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
 
 
        

@@ -42,7 +42,7 @@ jobs:
         # Check if there are changes to commit
         if ! git diff --cached --quiet; then
           git diff --cached --quiet || git commit -m "Weekly update: combine and deduplicate CSV files [skip ci]"
-          git push
+          for i in 1 2 3 4 5; do git pull --rebase && git push && break; git rebase --abort 2>/dev/null || true; [ "$i" = 5 ] && exit 1; sleep $((RANDOM % 20 + 5)); done
         else
           echo "No changes to commit."
         fi
