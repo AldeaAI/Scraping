@@ -252,3 +252,31 @@ def test_coordinates_are_mixed_with_the_searches(tmp_path, monkeypatch):
     m.run_session(["apartamento"], ["medellin"], minutes=1, max_requests=10)
     listing_requests = [i for i, url in enumerate(fake.urls) if "/inmueble/" in url]
     assert listing_requests == [4, 9]  # one in five, from the start of the session
+
+
+def test_coordinates_go_to_every_neighbourhood_first():
+    listings = {}
+    for barrio, count, located in (("LAURELES", 6, 3), ("BELEN", 4, 0), ("ROBLEDO", 2, 0)):
+        for i in range(count):
+            key = f"{barrio}{i}"
+            listings[key] = {"id": key, "search_city": "medellin", "neighborhood": barrio, "link": f"/x/{key}",
+                             "lat": "6.2" if i < located else "", "last_seen": f"2026-12-{10 + i:02d}"}
+    chosen = [row["id"] for row in m.to_locate(listings, ["medellin"])]
+    # One in each barrio without a location, newest first, before a second anywhere.
+    assert chosen[:2] == ["BELEN3", "ROBLEDO1"]
+    assert chosen[2:4] == ["BELEN2", "ROBLEDO0"]
+    assert chosen.index("LAURELES5") > chosen.index("ROBLEDO0")
+
+
+def test_coordinates_from_the_old_scrapers_are_copied(tmp_path):
+    folder = tmp_path / "Apartments"
+    folder.mkdir()
+    (folder / "listings_data_m2_medellin_2026-05-01.csv").write_text(
+        "Extraction Date,coordinates,propertyId\n"
+        "2026-05-01,\"{'lon': -75.57, 'lat': 6.21}\",A\n"
+        "2026-05-01,\"{'lon': 0, 'lat': 0}\",B\n"
+        "2026-05-01,,C\n", encoding="utf-8")
+    listings = {"A": {"id": "A", "lat": ""}, "B": {"id": "B", "lat": ""}, "D": {"id": "D", "lat": "6.3", "lon": "-75.6"}}
+    assert m.fill_from_old_scrapers(listings, [folder, tmp_path / "missing"]) == 1
+    assert (listings["A"]["lat"], listings["A"]["lon"], listings["A"]["located_on"]) == ("6.21", "-75.57", "2026-05-01")
+    assert not listings["B"]["lat"] and listings["D"]["lat"] == "6.3"

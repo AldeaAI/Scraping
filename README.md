@@ -17,9 +17,12 @@ a block (403 or a bot-check page), so a failure email means something needs atte
   after 30 days (90 if it was empty): with about 95 slices a day, the whole plan (about 2,900
   slices) is read about once a month, and new listings appear within that time.
 - **Coordinates.** Search results carry no position, so a listing's own page is fetched once for
-  its coordinates, but only for a sample: up to 10 listings per neighbourhood (and every listing
-  without one). The others take their neighbourhood's position when the data is used. One request
-  in five goes to this, mixed with the searches, so every session locates some even if it ends early.
+  its coordinates, but only for a sample, spread out first: one listing in every neighbourhood,
+  then a second in each, and so on up to 10 (listings without a neighbourhood are each located,
+  in the second round). The others take their neighbourhood's position when the data is used.
+  One request in five goes to this, mixed with the searches, so every session locates some even
+  if it ends early. Before that, each session copies the coordinates the old browser scrapers
+  saved in `data/Apartments|Houses|Offices/` for the same listing id, which costs no request.
 
 **Not getting blocked.** The site rate-limits (HTTP 429 with Retry-After) and uses a bot-protection
 service, so the collector is deliberately slow and stops early rather than push through:
