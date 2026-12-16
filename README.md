@@ -23,6 +23,12 @@ a block (403 or a bot-check page), so a failure email means something needs atte
   One request in five goes to this, mixed with the searches, so every session locates some even
   if it ends early. Before that, each session copies the coordinates the old browser scrapers
   saved in `data/Apartments|Houses|Offices/` for the same listing id, which costs no request.
+  Listings the site marks as approximately located (`approximate_location` = S) are not located:
+  their page shows a deliberately shifted position.
+- **Nearby places.** Every search result lists up to six places near the listing (notaries,
+  shops, clinics) with coordinates. Their median is saved for every listing as `poi_lat`,
+  `poi_lon`, with `poi_spread_m` (how far the places are from it) and `poi_count`: an approximate
+  position for the whole market, at no extra request.
 
 **Not getting blocked.** The site rate-limits (HTTP 429 with Retry-After) and uses a bot-protection
 service, so the collector is deliberately slow and stops early rather than push through:
