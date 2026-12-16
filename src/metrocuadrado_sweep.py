@@ -9,8 +9,9 @@ slices are remembered in slices.csv.
 
 Collection runs in one short session a day, at a different hour each day. Each reads the slices
 that are due (each slice about once a month, oldest first) and, in one request out of five, fetches
-coordinates for a sample of new listings: up to ten per neighbourhood, the rest take their
-neighbourhood's position downstream. The site allows about 120 requests before asking for a long
+coordinates for a sample of new listings: first one per neighbourhood, then more, up to ten; the
+rest take their neighbourhood's position downstream. Coordinates the old browser scrapers saved
+for the same listing are copied first, with no request. The site allows about 120 requests before asking for a long
 break; the session then ends, which is normal.
 
 Data, under data/metrocuadrado/:
@@ -480,9 +481,12 @@ def read_slice(fetcher: Fetcher, slices: dict[tuple, dict], row: dict, listings:
 
 
 def to_locate(listings: dict[str, dict], cities: list[str]) -> list[dict]:
-    """Listings to fetch coordinates for: until a neighbourhood has LOCATE_PER_NEIGHBORHOOD
-    located listings, then none of it (the rest take the neighbourhood's position). Listings
-    without a neighbourhood are always located. Newest first."""
+    """Listings to fetch coordinates for, one round at a time: first one listing in every
+    neighbourhood that has none located, then a second in each, and so on up to
+    LOCATE_PER_NEIGHBORHOOD (the rest take the neighbourhood's position). One located listing is
+    enough to place a neighbourhood on the map, so spreading the few daily requests widely comes
+    first. Listings without a neighbourhood have no position to borrow and are each located, in
+    the second round. Newest first within a round."""
     located: dict[tuple, int] = {}
     for row in listings.values():
         if row.get("lat"):
@@ -492,14 +496,54 @@ def to_locate(listings: dict[str, dict], cities: list[str]) -> list[dict]:
                if not row.get("lat") and row.get("search_city") in cities and row.get("link")
                and int(row.get("locate_attempts") or 0) < MAX_LOCATE_ATTEMPTS]
     pending.sort(key=lambda row: (row.get("last_seen") or "", row["id"]), reverse=True)
-    chosen = []
+    ranked = []
     for row in pending:
         key = (row.get("search_city"), slug(row.get("neighborhood")))
-        if key[1] and located.get(key, 0) >= LOCATE_PER_NEIGHBORHOOD:
+        if not key[1]:
+            ranked.append((1, len(ranked), row))
             continue
-        located[key] = located.get(key, 0) + 1  # count it as planned
-        chosen.append(row)
-    return chosen
+        if located.get(key, 0) >= LOCATE_PER_NEIGHBORHOOD:
+            continue
+        ranked.append((located.get(key, 0), len(ranked), row))  # its round: located so far, plus planned
+        located[key] = located.get(key, 0) + 1
+    return [row for _, _, row in sorted(ranked, key=lambda item: item[:2])]
+
+
+OLD_SCRAPER_DIRS = [Path("data/Apartments"), Path("data/Houses"), Path("data/Offices")]
+_OLD_COORDINATES = re.compile(r"'lon': (-?[\d.]+), 'lat': (-?[\d.]+)")
+
+
+def old_scraper_coordinates(dirs: list[Path] = OLD_SCRAPER_DIRS) -> dict[str, tuple[str, str, str]]:
+    """Coordinates the old browser scrapers saved (data/<Type>/listings_data_m2_*.csv), by listing
+    id: (lat, lon, date). The same listing id is the same listing, so these need no request."""
+    found: dict[str, tuple[str, str, str]] = {}
+    for directory in dirs:
+        for path in sorted(directory.glob("listings_data_m2_*.csv")):
+            try:
+                with path.open(newline="", encoding="utf-8") as handle:
+                    for row in csv.DictReader(handle):
+                        match = _OLD_COORDINATES.search(row.get("coordinates") or "")
+                        listing_id = row.get("propertyId")
+                        if not match or not listing_id:
+                            continue
+                        lon, lat = float(match.group(1)), float(match.group(2))
+                        if abs(lat) < 0.5 and abs(lon) < 0.5:
+                            continue
+                        found[listing_id] = (match.group(2), match.group(1), row.get("Extraction Date") or "")
+            except (OSError, UnicodeDecodeError, csv.Error) as error:
+                log.warning("Skipped %s: %s", path, error)
+    return found
+
+
+def fill_from_old_scrapers(listings: dict[str, dict], dirs: list[Path] = OLD_SCRAPER_DIRS) -> int:
+    """Give listings without coordinates the ones the old scrapers saved for the same id."""
+    old = old_scraper_coordinates(dirs)
+    filled = 0
+    for key, row in listings.items():
+        if not row.get("lat") and key in old:
+            row["lat"], row["lon"], row["located_on"] = old[key]
+            filled += 1
+    return filled
 
 
 def append_session(record: dict) -> None:
@@ -522,6 +566,9 @@ def run_session(types: list[str], cities: list[str], minutes: float, max_request
     started = time.monotonic()
     deadline = started + minutes * 60
     listings = read_listings()
+    filled = fill_from_old_scrapers(listings)
+    if filled:
+        log.info("%d listings located from the old scrapers' files", filled)
     known_before = set(listings)
     slices = read_slices()
     for search_type in types:
