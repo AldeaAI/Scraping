@@ -83,6 +83,7 @@ LISTING_COLUMNS = [
     "common_neighborhood", "state", "owner_type", "company_id", "approximate_location",
     "amenities", "link", "search_type", "search_city", "first_seen", "last_seen",
     "lat", "lon", "located_on", "locate_attempts",
+    "poi_lat", "poi_lon", "poi_spread_m", "poi_count",
 ]
 SIGHTING_COLUMNS = ["id", "sale_price", "search_type", "search_city"]
 
@@ -267,6 +268,31 @@ def _number(value):
     return int(number) if number.is_integer() else number
 
 
+def nearby_places_centre(result: dict) -> dict:
+    """Each search result lists up to six places near the listing ("geopoints": notaries, shops,
+    clinics) with their coordinates. Their median is an approximate position for every listing,
+    at no extra request; ``poi_spread_m`` (median distance of the places to it) says how tight
+    it is. Exact coordinates still come from the listing's own page."""
+    points = []
+    for place in result.get("geopoints") or []:
+        try:
+            lat, lon = float(place.get("latitude")), float(place.get("longitude"))
+        except (TypeError, ValueError):
+            continue
+        if abs(lat) > 0.5 or abs(lon) > 0.5:
+            points.append((lat, lon))
+    if not points:
+        return {}
+    lats, lons = sorted(p[0] for p in points), sorted(p[1] for p in points)
+    mid = len(points) // 2
+    lat = lats[mid] if len(points) % 2 else (lats[mid - 1] + lats[mid]) / 2
+    lon = lons[mid] if len(points) % 2 else (lons[mid - 1] + lons[mid]) / 2
+    distances = sorted(((p[0] - lat) * 111_000) ** 2 + ((p[1] - lon) * 110_500) ** 2 for p in points)
+    spread = distances[len(distances) // 2] ** 0.5
+    return {"poi_lat": round(lat, 6), "poi_lon": round(lon, 6), "poi_spread_m": round(spread),
+            "poi_count": len(points)}
+
+
 def listing_row(result: dict, search_type: str, search_city: str) -> dict:
     """Flatten one search result into a listings.csv row (without dates and location)."""
     featured = _featured(result)
@@ -298,6 +324,7 @@ def listing_row(result: dict, search_type: str, search_city: str) -> dict:
         "link": result.get("link"),
         "search_type": search_type,
         "search_city": search_city,
+        **nearby_places_centre(result),
     }
 
 
@@ -486,7 +513,8 @@ def to_locate(listings: dict[str, dict], cities: list[str]) -> list[dict]:
     LOCATE_PER_NEIGHBORHOOD (the rest take the neighbourhood's position). One located listing is
     enough to place a neighbourhood on the map, so spreading the few daily requests widely comes
     first. Listings without a neighbourhood have no position to borrow and are each located, in
-    the second round. Newest first within a round."""
+    the second round. Listings the site marks as approximately located are skipped: their page
+    shows a deliberately shifted position. Newest first within a round."""
     located: dict[tuple, int] = {}
     for row in listings.values():
         if row.get("lat"):
@@ -494,7 +522,8 @@ def to_locate(listings: dict[str, dict], cities: list[str]) -> list[dict]:
             located[key] = located.get(key, 0) + 1
     pending = [row for row in listings.values()
                if not row.get("lat") and row.get("search_city") in cities and row.get("link")
-               and int(row.get("locate_attempts") or 0) < MAX_LOCATE_ATTEMPTS]
+               and int(row.get("locate_attempts") or 0) < MAX_LOCATE_ATTEMPTS
+               and row.get("approximate_location") != "S"]  # the site offsets these on purpose
     pending.sort(key=lambda row: (row.get("last_seen") or "", row["id"]), reverse=True)
     ranked = []
     for row in pending:

@@ -280,3 +280,24 @@ def test_coordinates_from_the_old_scrapers_are_copied(tmp_path):
     assert m.fill_from_old_scrapers(listings, [folder, tmp_path / "missing"]) == 1
     assert (listings["A"]["lat"], listings["A"]["lon"], listings["A"]["located_on"]) == ("6.21", "-75.57", "2026-05-01")
     assert not listings["B"]["lat"] and listings["D"]["lat"] == "6.3"
+
+
+def test_nearby_places_give_an_approximate_position():
+    r = result("A")
+    r["geopoints"] = [{"latitude": "6.2000", "longitude": "-75.5700"}, {"latitude": "6.2010", "longitude": "-75.5710"},
+                      {"latitude": "6.2020", "longitude": "-75.5720"}, {"latitude": "0", "longitude": "0"},
+                      {"latitude": "bad", "longitude": None}]
+    row = m.listing_row(r, "apartamento", "medellin")
+    assert (row["poi_lat"], row["poi_lon"], row["poi_count"]) == (6.201, -75.571, 3)
+    assert 100 < row["poi_spread_m"] < 200  # the outer two are ~157 m from the middle one
+    assert "poi_lat" not in m.listing_row(result("B"), "apartamento", "medellin")
+
+
+def test_approximately_located_listings_are_not_located():
+    listings = {
+        "A": {"id": "A", "search_city": "medellin", "neighborhood": "LAURELES", "link": "/x/a", "lat": "",
+              "approximate_location": "S"},
+        "B": {"id": "B", "search_city": "medellin", "neighborhood": "BELEN", "link": "/x/b", "lat": "",
+              "approximate_location": "N"},
+    }
+    assert [row["id"] for row in m.to_locate(listings, ["medellin"])] == ["B"]
