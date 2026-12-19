@@ -10,3 +10,4 @@ date,minutes,requests,throttled,slices_read,slices_due_left,listings_seen,new_li
 2026-12-16,9.5,153,1,121,2642,717,374,30,the site asked for a 300 s break after 153 requests
 2026-12-17,9.8,153,1,121,2580,447,124,29,the site asked for a 300 s break after 153 requests
 2026-12-18,9.6,153,1,121,2535,660,405,29,the site asked for a 300 s break after 153 requests
+2026-12-19,9.5,153,1,121,2493,673,379,30,the site asked for a 300 s break after 153 requests
